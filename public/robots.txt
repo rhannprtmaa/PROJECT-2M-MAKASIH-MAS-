@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://posbasic.example.com/sitemap.xml

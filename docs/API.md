@@ -1,6 +1,6 @@
 # Kontrak API MultiPOS v1
 
-**Status Tahap 2:** `GET /health`, `GET /me`, `POST /business/onboarding`, seluruh endpoint master data (outlet, kategori, menu, meja, staf outlet), dan publik `POST /menu/resolve` sudah diimplementasikan. Endpoint transaksi, shift, dashboard, dan laporan masih berupa rancangan. [Panduan lokal](../README.md) · [PRD](PRD.md) · [Desain backend](BACKEND-DESIGN.md)
+**Status Tahap 3:** `GET /health`, `GET /me`, `POST /business/onboarding`, seluruh endpoint master data (outlet, kategori, menu, meja, staf outlet), publik `POST /menu/resolve`, alur tunai end-to-end (checkout meja/walk-in, "Saya di kasir", order, pembayaran tunai, void, sub-order outlet, struk), shift, dashboard, dan laporan penjualan sudah diimplementasikan. Pembayaran QRIS, webhook Midtrans, dan Realtime masih berupa rancangan untuk tahap berikutnya; checkout QRIS yang belum aktif ditolak `409 PAYMENT_METHOD_UNAVAILABLE` dan merchant aktif yang belum diproses gateway mendapat `503 SERVICE_UNAVAILABLE`. [Panduan lokal](../README.md) · [PRD](PRD.md) · [Desain backend](BACKEND-DESIGN.md)
 
 ## 1. URL, autentikasi, dan format
 

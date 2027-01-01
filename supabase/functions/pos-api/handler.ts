@@ -6,6 +6,7 @@ import {
   type Route,
 } from "./context.ts";
 import { masterRoutes } from "./master.ts";
+import { orderRoutes } from "./orders.ts";
 import { callAdmin, callRpc } from "./rpc.ts";
 import { parseBusiness } from "./validation.ts";
 
@@ -52,7 +53,7 @@ const coreRoutes: Route[] = [
   },
 ];
 
-const routes: Route[] = [...coreRoutes, ...masterRoutes];
+const routes: Route[] = [...coreRoutes, ...masterRoutes, ...orderRoutes];
 
 export function createHandler(config: Config, request: typeof fetch = fetch) {
   return async (req: Request): Promise<Response> => {
@@ -99,6 +100,7 @@ export function createHandler(config: Config, request: typeof fetch = fetch) {
     const ctx: RequestContext = {
       config,
       request,
+      headers: req.headers,
       url,
       authorization,
       fail,

@@ -56,13 +56,45 @@ begin
     'public.prepare_staff_create(uuid,text)'::regprocedure,
     'public.link_staff_account(uuid,text,text,uuid)'::regprocedure,
     'public.staff_target(uuid)'::regprocedure,
-    'public.set_staff_active(uuid,boolean)'::regprocedure
+    'public.set_staff_active(uuid,boolean)'::regprocedure,
+    'public.list_shifts(integer,integer)'::regprocedure,
+    'public.get_current_shift()'::regprocedure,
+    'public.open_shift(bigint)'::regprocedure,
+    'public.close_shift(uuid,bigint)'::regprocedure,
+    'public.create_walk_in_order(uuid,text,jsonb)'::regprocedure,
+    'public.confirm_cash_payment(uuid)'::regprocedure,
+    'public.void_cash_order(uuid,text)'::regprocedure,
+    'public.list_sub_orders(uuid,text[],date,date,integer,integer)'::regprocedure,
+    'public.get_sub_order(uuid)'::regprocedure,
+    'public.set_sub_order_status(uuid,text,text)'::regprocedure,
+    'public.list_orders(integer,integer,text,text,uuid,date,date,integer)'::regprocedure,
+    'public.get_order(uuid)'::regprocedure,
+    'public.get_receipt(uuid)'::regprocedure,
+    'public.get_dashboard()'::regprocedure,
+    'public.get_sales_report(date,date,uuid)'::regprocedure
   ]::regprocedure[] loop
     assert not has_function_privilege('anon', func, 'execute'), 'Anon execute: ' || func;
     assert has_function_privilege('authenticated', func, 'execute'), 'Missing execute: ' || func;
   end loop;
-  assert has_function_privilege('anon', 'public.resolve_menu(text)'::regprocedure, 'execute');
-  assert has_function_privilege('authenticated', 'public.resolve_menu(text)'::regprocedure, 'execute');
+  foreach func in array array[
+    'public.resolve_menu(text)'::regprocedure,
+    'public.create_table_order(text,uuid,text,jsonb)'::regprocedure,
+    'public.get_order_status(text)'::regprocedure,
+    'public.request_cashier(text)'::regprocedure
+  ]::regprocedure[] loop
+    assert has_function_privilege('anon', func, 'execute'), 'Missing anon execute: ' || func;
+    assert has_function_privilege('authenticated', func, 'execute'), 'Missing execute: ' || func;
+  end loop;
+  foreach func in array array[
+    'private.require_rupiah(bigint)'::regprocedure,
+    'private.shift_summary(public.shifts)'::regprocedure,
+    'private.create_order_core(uuid,public.order_type,uuid,uuid,text,jsonb)'::regprocedure,
+    'private.finalize_order_payment(public.orders,timestamptz)'::regprocedure
+  ]::regprocedure[] loop
+    assert not has_function_privilege('anon', func, 'execute'), 'Anon private execute: ' || func;
+    assert not has_function_privilege('authenticated', func, 'execute'),
+      'Authenticated private execute: ' || func;
+  end loop;
   assert exists (select 1 from storage.buckets where id = 'menu-images' and public
     and file_size_limit = 2000000 and allowed_mime_types = array['image/jpeg','image/png','image/webp']);
 
@@ -149,6 +181,17 @@ begin
   assert (select sum(subtotal) from public.order_items i join public.orders o on i.order_id = o.id
           where o.order_no = 900001) = 20000;
   assert (public.get_me() -> 'payment_methods') = '["tunai"]'::jsonb;
+  assert (public.get_dashboard() #>> '{gross_received,cash}')::bigint = 20000;
+  assert (public.get_dashboard() ->> 'outlet_revenue')::bigint = 20000;
+  assert jsonb_array_length(public.get_dashboard() -> 'active_sub_orders_by_outlet') = 2;
+  assert (
+    public.get_sales_report((now() at time zone 'Asia/Jakarta')::date,
+      (now() at time zone 'Asia/Jakarta')::date, null) #>> '{gross_received,cash}'
+  )::bigint = 20000;
+  assert jsonb_array_length(
+    public.get_sales_report((now() at time zone 'Asia/Jakarta')::date,
+      (now() at time zone 'Asia/Jakarta')::date, null) -> 'outlet_sales'
+  ) = 2;
   assert private.can_manage_image(business || '/20000000-0000-4000-8000-000000000001/example.jpg');
   assert not private.can_manage_image(business || '/20000000-0000-4000-8000-000000000001/../example.jpg');
   assert not private.can_manage_image(business || '/20000000-0000-4000-8000-000000000001/example.svg');
@@ -195,6 +238,33 @@ begin
     perform public.list_outlets(25, 0);
     raise exception 'Staff listed outlets';
   exception when sqlstate 'PT403' then null;
+  end;
+  begin
+    perform public.list_orders(25, 0, null, null, null, null, null, null);
+    raise exception 'Staff listed orders';
+  exception when sqlstate 'PT403' then null;
+  end;
+  begin
+    perform public.get_dashboard();
+    raise exception 'Staff opened dashboard';
+  exception when sqlstate 'PT403' then null;
+  end;
+  begin
+    perform public.open_shift(0);
+    raise exception 'Staff opened shift';
+  exception when sqlstate 'PT403' then null;
+  end;
+  assert jsonb_array_length(
+    public.list_sub_orders(
+      '20000000-0000-4000-8000-000000000001', null, null, null, 25, 0
+    )
+  ) = 1;
+  begin
+    perform public.list_sub_orders(
+      '20000000-0000-4000-8000-000000000002', null, null, null, 25, 0
+    );
+    raise exception 'Staff listed another outlet sub-orders';
+  exception when sqlstate 'PT404' then null;
   end;
 end;
 $$;

@@ -204,6 +204,239 @@ Deno.test("Stage 2: SQL error messages map to specific API codes before status f
   equal((await res.json()).error.code, "IDEMPOTENCY_CONFLICT");
 });
 
+Deno.test("Stage 3: public checkout/order-status, filters, shifts, reports, and validation", async () => {
+  const calls: Array<{ path: string; body: Record<string, unknown> | null; auth: string | null }> =
+    [];
+  let checkoutReplay = false;
+  const handle = createHandler(config, (url, init) => {
+    const path = String(url);
+    const body = init?.body ? JSON.parse(String(init.body)) : null;
+    calls.push({ path, body, auth: new Headers(init?.headers).get("Authorization") });
+    if (path.endsWith("/rpc/create_table_order") || path.endsWith("/rpc/create_walk_in_order")) {
+      return Promise.resolve(Response.json({
+        replay: checkoutReplay,
+        order_token: "order-token",
+        order: { id: "order" },
+      }));
+    }
+    if (path.endsWith("/rpc/get_order_status")) {
+      return Promise.resolve(Response.json({
+        order: { id: "order" },
+        realtime_topic: "order-watch:abc",
+      }));
+    }
+    if (path.endsWith("/rpc/request_cashier")) {
+      return Promise.resolve(Response.json({ cashier_requested_at: "2026-01-01T00:00:00Z" }));
+    }
+    if (path.endsWith("/rpc/list_orders")) {
+      return Promise.resolve(Response.json([{ id: "a" }, { id: "b" }]));
+    }
+    if (path.endsWith("/rpc/get_sales_report")) {
+      return Promise.resolve(Response.json({ outlet_sales: [] }));
+    }
+    return Promise.resolve(Response.json({ ok: true }));
+  });
+  const orderId = "6a1203d7-6b10-4dd8-9a12-37f272416fe4";
+  const itemId = "0ba753be-bdda-4b5e-a63d-048a4197c096";
+  const outletId = "01d8776e-7034-4e76-89fe-01863e09580e";
+  const tableToken = "a".repeat(64);
+  const checkoutBody = {
+    table_token: ` ${tableToken} `,
+    client_order_id: orderId,
+    payment_method: "tunai",
+    items: [{ menu_item_id: itemId, qty: 2 }],
+  };
+  const checkoutRequest = (body: unknown) =>
+    new Request(`${base}/v1/orders/checkout`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+
+  let res = await handle(checkoutRequest(checkoutBody));
+  equal(res.status, 201);
+  equal(res.headers.get("Cache-Control"), "no-store");
+  equal(await res.json(), { data: { order_token: "order-token", order: { id: "order" } } });
+  equal(calls.at(-1)?.path, `${config.restUrl}/rpc/create_table_order`);
+  equal(calls.at(-1)?.auth, null);
+  equal(calls.at(-1)?.body, {
+    p_table_token: tableToken,
+    p_client_order_id: orderId,
+    p_method: "tunai",
+    p_items: [{ menu_item_id: itemId, qty: 2 }],
+  });
+  checkoutReplay = true;
+  res = await handle(checkoutRequest({ ...checkoutBody, table_token: tableToken }));
+  equal(res.status, 200);
+  equal(await res.json(), { data: { order_token: "order-token", order: { id: "order" } } });
+  for (
+    const bad of [
+      {},
+      { ...checkoutBody, items: [] },
+      { ...checkoutBody, items: [{ menu_item_id: itemId, qty: 100 }] },
+      { ...checkoutBody, payment_method: "card" },
+      { ...checkoutBody, extra: true },
+    ]
+  ) {
+    equal((await handle(checkoutRequest(bad))).status, 400);
+  }
+
+  res = await handle(new Request(`${base}/v1/order-status`, {
+    headers: { "X-Order-Token": "secret-token" },
+  }));
+  equal(res.status, 200);
+  equal(calls.at(-1)?.path, `${config.restUrl}/rpc/get_order_status`);
+  equal(calls.at(-1)?.auth, null);
+  equal(calls.at(-1)?.body, { p_order_token: "secret-token" });
+  equal(await res.json(), {
+    data: { order: { id: "order" }, realtime_topic: "order-watch:abc" },
+  });
+  res = await handle(new Request(`${base}/v1/order-status/request-cashier`, {
+    method: "POST",
+    headers: { "X-Order-Token": "secret-token" },
+  }));
+  equal(res.status, 200);
+  equal(calls.at(-1)?.body, { p_order_token: "secret-token" });
+  equal(calls.at(-1)?.auth, null);
+
+  const walkInBody = {
+    client_order_id: orderId,
+    payment_method: "tunai",
+    items: [{ menu_item_id: itemId, qty: 1 }],
+  };
+  equal(
+    (await handle(new Request(`${base}/v1/orders/walk-in`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(walkInBody),
+    }))).status,
+    401,
+  );
+  res = await handle(new Request(`${base}/v1/orders/walk-in`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(walkInBody),
+  }));
+  equal(res.status, 200);
+  equal(calls.at(-1)?.path, `${config.restUrl}/rpc/create_walk_in_order`);
+  equal(calls.at(-1)?.auth, headers.Authorization);
+  equal(calls.at(-1)?.body, {
+    p_client_order_id: orderId,
+    p_method: "tunai",
+    p_items: [{ menu_item_id: itemId, qty: 1 }],
+  });
+
+  res = await handle(new Request(
+    `${base}/v1/orders?status=menunggu_bayar&payment_method=tunai&order_no=${
+      encodeURIComponent("#0028")
+    }&outlet_id=${outletId}&from=2026-01-01&to=2026-01-31&limit=1`,
+    { headers },
+  ));
+  equal(res.status, 200);
+  const listBody = await res.json();
+  equal(listBody.data.items, [{ id: "a" }]);
+  equal(typeof listBody.data.next_cursor, "string");
+  equal(calls.at(-1)?.body, {
+    p_status: "menunggu_bayar",
+    p_payment_method: "tunai",
+    p_outlet_id: outletId,
+    p_from: "2026-01-01",
+    p_to: "2026-01-31",
+    p_order_no: 28,
+    p_limit: 2,
+    p_offset: 0,
+  });
+  for (
+    const query of [
+      "status=hangus",
+      "payment_method=card",
+      "order_no=0",
+      "order_no=abc",
+      "from=2026-02-30",
+      "from=2026-02-01&to=2026-01-01",
+      "outlet_id=bad",
+    ]
+  ) {
+    equal((await handle(new Request(`${base}/v1/orders?${query}`, { headers }))).status, 400);
+  }
+
+  res = await handle(new Request(`${base}/v1/shifts/open`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ opening_cash: 50000 }),
+  }));
+  equal(res.status, 200);
+  equal(calls.at(-1)?.path, `${config.restUrl}/rpc/open_shift`);
+  equal(calls.at(-1)?.body, { p_opening_cash: 50000 });
+  res = await handle(new Request(`${base}/v1/shifts/open`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ opening_cash: -1 }),
+  }));
+  equal(res.status, 400);
+  res = await handle(new Request(`${base}/v1/shifts/${orderId}/close`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ actual_cash: 45000 }),
+  }));
+  equal(res.status, 200);
+  equal(calls.at(-1)?.body, { p_shift_id: orderId, p_actual_cash: 45000 });
+
+  res = await handle(new Request(`${base}/v1/reports/sales?from=2026-01-01&to=2026-01-31&outlet_id=${outletId}`, {
+    headers,
+  }));
+  equal(res.status, 200);
+  equal(calls.at(-1)?.path, `${config.restUrl}/rpc/get_sales_report`);
+  equal(calls.at(-1)?.body, {
+    p_from: "2026-01-01",
+    p_to: "2026-01-31",
+    p_outlet_id: outletId,
+  });
+  equal((await handle(new Request(`${base}/v1/reports/sales?from=2026-01-01`, { headers }))).status, 400);
+  equal(
+    (await handle(new Request(`${base}/v1/reports/sales?from=2026-02-01&to=2026-01-01`, { headers })))
+      .status,
+    400,
+  );
+
+  res = await handle(new Request(`${base}/v1/sub-orders/${orderId}/status`, {
+    method: "PATCH",
+    headers,
+    body: JSON.stringify({ status: "ditolak", reason: " Stok habis " }),
+  }));
+  equal(res.status, 200);
+  equal(calls.at(-1)?.body, {
+    p_sub_order_id: orderId,
+    p_status: "ditolak",
+    p_reason: "Stok habis",
+  });
+  equal(
+    (await handle(new Request(`${base}/v1/sub-orders/${orderId}/status`, {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({ status: "hangus" }),
+    }))).status,
+    400,
+  );
+  equal(
+    (await handle(new Request(`${base}/v1/orders/${orderId}/void`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ reason: " " }),
+    }))).status,
+    400,
+  );
+  const preflight = await handle(new Request(`${base}/v1/orders/walk-in`, {
+    method: "OPTIONS",
+    headers,
+  }));
+  equal(preflight.status, 204);
+  equal(
+    (preflight.headers.get("Access-Control-Allow-Headers") ?? "").includes("x-order-token"),
+    true,
+  );
+});
+
 Deno.test("Stage 2: staff creation uses Auth Admin, cleans up orphans, and updates ban state", async () => {
   const staffConfig = {
     ...config,

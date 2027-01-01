@@ -42,6 +42,7 @@ export type JsonRead =
 export interface RequestContext {
   config: Config;
   request: typeof fetch;
+  headers: Headers;
   url: URL;
   authorization: string | null;
   fail: (code: ErrorCode, message?: string) => Response;

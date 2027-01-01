@@ -212,6 +212,117 @@ export function parseStaffPatch(value: unknown): { is_active: boolean } | null {
   return { is_active: value.is_active };
 }
 
+export const ORDER_STATUSES = ["menunggu_bayar", "lunas", "dibatalkan", "kedaluwarsa"] as const;
+export const SUB_ORDER_STATUSES = ["masuk", "diproses", "siap", "selesai", "ditolak"] as const;
+export const PAYMENT_METHODS = ["tunai", "qris"] as const;
+
+export function parseDateValue(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (year < 1 || month < 1 || month > 12 || day < 1) return null;
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  return day <= days[month - 1] ? value : null;
+}
+
+function parseOrderItems(value: unknown): { menu_item_id: string; qty: number }[] | null {
+  if (!Array.isArray(value) || value.length < 1 || value.length > 50) return null;
+  const items: { menu_item_id: string; qty: number }[] = [];
+  for (const element of value) {
+    if (!isRecord(element) || !onlyKeys(element, ["menu_item_id", "qty"])) return null;
+    if (!isUuid(element.menu_item_id)) return null;
+    if (
+      typeof element.qty !== "number" || !Number.isInteger(element.qty) ||
+      element.qty < 1 || element.qty > 99
+    ) return null;
+    items.push({ menu_item_id: element.menu_item_id, qty: element.qty });
+  }
+  return items;
+}
+
+function parseOrderMethod(value: unknown): "tunai" | "qris" | null {
+  return value === "tunai" || value === "qris" ? value : null;
+}
+
+export function parseTableCheckout(value: unknown): {
+  table_token: string;
+  client_order_id: string;
+  payment_method: "tunai" | "qris";
+  items: { menu_item_id: string; qty: number }[];
+} | null {
+  if (
+    !isRecord(value) ||
+    !onlyKeys(value, ["table_token", "client_order_id", "payment_method", "items"])
+  ) return null;
+  if (typeof value.table_token !== "string") return null;
+  const tableToken = value.table_token.trim();
+  if (tableToken.length < 1 || tableToken.length > 200) return null;
+  if (!isUuid(value.client_order_id)) return null;
+  const method = parseOrderMethod(value.payment_method);
+  if (!method) return null;
+  const items = parseOrderItems(value.items);
+  if (!items) return null;
+  return {
+    table_token: tableToken,
+    client_order_id: value.client_order_id,
+    payment_method: method,
+    items,
+  };
+}
+
+export function parseWalkInCheckout(value: unknown): {
+  client_order_id: string;
+  payment_method: "tunai" | "qris";
+  items: { menu_item_id: string; qty: number }[];
+} | null {
+  if (
+    !isRecord(value) ||
+    !onlyKeys(value, ["client_order_id", "payment_method", "items"])
+  ) return null;
+  if (!isUuid(value.client_order_id)) return null;
+  const method = parseOrderMethod(value.payment_method);
+  if (!method) return null;
+  const items = parseOrderItems(value.items);
+  if (!items) return null;
+  return {
+    client_order_id: value.client_order_id,
+    payment_method: method,
+    items,
+  };
+}
+
+export function parseMoneyInput(value: unknown, key: string): number | null {
+  if (!isRecord(value) || !onlyKeys(value, [key])) return null;
+  const amount = value[key];
+  if (typeof amount !== "number" || !Number.isInteger(amount)) return null;
+  return amount >= 0 && amount <= MAX_RUPIAH ? amount : null;
+}
+
+export function parseVoidInput(value: unknown): { reason: string } | null {
+  if (!isRecord(value) || !onlyKeys(value, ["reason"])) return null;
+  if (typeof value.reason !== "string") return null;
+  const reason = value.reason.trim();
+  return reason.length >= 1 && reason.length <= 500 ? { reason } : null;
+}
+
+export function parseSubOrderStatus(value: unknown): { status: string; reason: string | null } | null {
+  if (!isRecord(value) || !onlyKeys(value, ["status", "reason"])) return null;
+  if (typeof value.status !== "string") return null;
+  if (!(SUB_ORDER_STATUSES as readonly string[]).includes(value.status)) return null;
+  let reason: string | null = null;
+  if ("reason" in value && value.reason !== null) {
+    if (typeof value.reason !== "string") return null;
+    const trimmed = value.reason.trim();
+    if (trimmed.length > 500) return null;
+    reason = trimmed.length > 0 ? trimmed : null;
+  }
+  return { status: value.status, reason };
+}
+
 function encodeCursor(offset: number, filter: string): string {
   return btoa(JSON.stringify({ o: offset, f: filter }))
     .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");

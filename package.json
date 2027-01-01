@@ -1,0 +1,16 @@
+{
+  "name": "multipos-backend",
+  "private": true,
+  "scripts": {
+    "supabase": "supabase",
+    "check": "supabase config validate && deno check supabase/functions/pos-api/index.ts tests/lite.ts && deno lint supabase/functions tests",
+    "test": "deno test tests/api_test.ts",
+    "test:lite": "deno run --allow-read=supabase,tests --allow-run=docker,node --allow-net=127.0.0.1 tests/lite.ts",
+    "test:db": "supabase db query --file tests/isolation.sql",
+    "test:local": "node tests/local.mjs"
+  },
+  "devDependencies": {
+    "deno": "2.9.10",
+    "supabase": "3.8.0"
+  }
+}

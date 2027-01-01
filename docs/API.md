@@ -1,6 +1,6 @@
 # Kontrak API MultiPOS v1
 
-**Status:** kontrak rancangan untuk BE dan FE; endpoint ini belum diimplementasikan. [PRD](PRD.md) · [Desain backend](BACKEND-DESIGN.md)
+**Status Tahap 1:** `GET /health`, `GET /me`, dan `POST /business/onboarding` sudah diimplementasikan untuk pengujian lokal. Endpoint lain di dokumen ini masih berupa rancangan. [Panduan lokal](../README.md) · [PRD](PRD.md) · [Desain backend](BACKEND-DESIGN.md)
 
 ## 1. URL, autentikasi, dan format
 
@@ -22,7 +22,9 @@
 | `401` | `UNAUTHENTICATED` (JWT staf/kasir tidak ada atau tidak valid) |
 | `403` | `FORBIDDEN` (role tidak diizinkan atau akun dinonaktifkan) |
 | `404` | `NOT_FOUND`, `TABLE_NOT_FOUND`, `ORDER_NOT_FOUND` (termasuk resource di luar cakupan dan token salah; jangan bocorkan keberadaan resource) |
+| `405` | `METHOD_NOT_ALLOWED` (metode HTTP salah) |
 | `409` | `ITEM_UNAVAILABLE`, `PAYMENT_METHOD_UNAVAILABLE`, `IDEMPOTENCY_CONFLICT`, `SHIFT_REQUIRED`, `SHIFT_ALREADY_OPEN`, `INVALID_STATUS_TRANSITION` |
+| `413` | `PAYLOAD_TOO_LARGE` (body onboarding melebihi 4.096 byte) |
 | `429` | `RATE_LIMITED` (ikuti `Retry-After`) |
 | `503` | `SERVICE_UNAVAILABLE` saat request belum dapat diproses; ulangi checkout dengan key yang sama |
 
@@ -87,6 +89,13 @@ Contoh checkout tunai lintas dua outlet:
 - Untuk tunai, tampilkan label, tanggal, meja, daftar item dan total; tombol **Saya di kasir** hanya untuk order tunai yang menunggu. Kasir mendapatkan order yang sudah dibuat; pelanggan tidak perlu menunjukkan barcode tambahan.
 
 ## 3. Kasir dan staf outlet
+
+**Urutan untuk FE (Tahap 1):**
+
+1. `GET /health` → `200 { "data": { "status": "ok" } }`. Endpoint ini hanya memeriksa fungsi HTTP. Alias tanpa versi: `/functions/v1/pos-api/health`.
+2. Daftar dengan Supabase Auth, verifikasi email, lalu login. `user_metadata.name` opsional untuk nama tampilan kasir; jika kosong, gunakan nama bisnis. Izin akses selalu ditentukan backend.
+3. Setelah registrasi kasir, panggil `POST /business/onboarding` dengan `{ "name": "Kantin Melati", "kind": "kantin" }`. Nama 1–120 karakter setelah spasi di tepi dihapus, `kind` opsional. Hasil sukses `200`, termasuk jika request yang sama dikirim ulang. Nama atau jenis bisnis yang berbeda pada percobaan berikutnya menghasilkan `409 IDEMPOTENCY_CONFLICT`. Staf atau akun nonaktif mendapat `403`.
+4. Saat login biasa, panggil `GET /me`. Akun yang belum menjalani onboarding dan akun nonaktif menerima `403 FORBIDDEN`. Tampilkan alur pendaftaran bisnis hanya untuk calon kasir. Jangan kirim `business_id` atau `role`. `payment_methods` untuk kantin berisi `["tunai"]` dan untuk cafe `[]` sampai merchant QRIS aktif.
 
 **Akun dan master data**
 

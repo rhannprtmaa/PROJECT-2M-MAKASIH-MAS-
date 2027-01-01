@@ -1,6 +1,6 @@
 # Desain Backend MultiPOS — MVP
 
-**Status:** rancangan implementasi. [PRD](PRD.md) · [Kontrak API dan uji Postman](API.md)
+**Status:** fondasi Tahap 1 tersedia untuk [pengujian lokal](../README.md). Bagian pemesanan, pembayaran dan Realtime masih berupa rancangan. [PRD](PRD.md) · [Kontrak API dan uji Postman](API.md)
 
 ## 1. Arsitektur
 
@@ -145,4 +145,4 @@ erDiagram
 | 4. QRIS Midtrans Sandbox | Charge, status, webhook, batal/kedaluwarsa, rekonsiliasi, webhook ganda dan pembayaran setelah shift tutup; uji setup cafe QRIS saja. |
 | 5. Realtime, laporan dan handoff | Subscription privat, dashboard, laporan, build types, dokumentasi lokal, Postman collection/environment dan smoke test. Uji reconnect dan otorisasi FE. |
 
-Struktur sumber yang direncanakan: `supabase/migrations/` (SQL untuk tabel/RLS/RPC), `supabase/functions/` (TypeScript untuk `pos-api`, `midtrans-webhook`, dan rekonsiliasi), `supabase/config.toml`, `supabase/seed.sql`, serta `postman/` untuk collection/environment. Semua file sumber dapat dibuka di VS Code. Supabase CLI + Docker untuk pengujian lokal; deploy endpoint webhook ke proyek staging yang dapat diakses Midtrans. Seluruh skenario HTTP dapat diuji terlebih dahulu sesuai [panduan API](API.md).
+Struktur sumber: `supabase/migrations/` (SQL untuk tabel/RLS/RPC), `supabase/functions/` (TypeScript), `supabase/config.jsonc` (Supabase CLI 3), `supabase/seed.sql`, dan `tests/`. `midtrans-webhook`, rekonsiliasi, serta `postman/` untuk collection/environment menyusul. Supabase CLI + Docker untuk pengujian lokal; deploy endpoint webhook ke proyek staging yang dapat diakses Midtrans. Seluruh skenario HTTP dapat diuji terlebih dahulu sesuai [panduan API](API.md).

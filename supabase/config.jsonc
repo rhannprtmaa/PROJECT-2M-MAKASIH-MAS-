@@ -26,7 +26,11 @@
   "edge_runtime": { "enabled": true, "deno_version": 2 },
   "functions": {
     // Health is public. Protected routes pass the user JWT to PostgREST for verification.
-    "pos-api": { "verify_jwt": false }
+    "pos-api": { "verify_jwt": false },
+    // Midtrans signs its own notifications; the function verifies SHA512 and
+    // re-checks status server-to-server. Reconcile requires the service key.
+    "midtrans-webhook": { "verify_jwt": false },
+    "reconcile-qris": { "verify_jwt": false }
   },
   "analytics": { "enabled": false },
   "studio": { "enabled": false },

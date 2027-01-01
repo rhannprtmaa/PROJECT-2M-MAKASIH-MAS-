@@ -1,6 +1,6 @@
 # Kontrak API MultiPOS v1
 
-**Status Tahap 3:** `GET /health`, `GET /me`, `POST /business/onboarding`, seluruh endpoint master data (outlet, kategori, menu, meja, staf outlet), publik `POST /menu/resolve`, alur tunai end-to-end (checkout meja/walk-in, "Saya di kasir", order, pembayaran tunai, void, sub-order outlet, struk), shift, dashboard, dan laporan penjualan sudah diimplementasikan. Pembayaran QRIS, webhook Midtrans, dan Realtime masih berupa rancangan untuk tahap berikutnya; checkout QRIS yang belum aktif ditolak `409 PAYMENT_METHOD_UNAVAILABLE` dan merchant aktif yang belum diproses gateway mendapat `503 SERVICE_UNAVAILABLE`. [Panduan lokal](../README.md) · [PRD](PRD.md) · [Desain backend](BACKEND-DESIGN.md)
+**Status Tahap 4:** `GET /health`, `GET /me`, `POST /business/onboarding`, seluruh endpoint master data (outlet, kategori, menu, meja, staf outlet), publik `POST /menu/resolve`, alur tunai end-to-end (checkout meja/walk-in, "Saya di kasir", order, pembayaran tunai, void, sub-order outlet, struk), QRIS Midtrans Sandbox end-to-end (checkout + charge Core API, webhook terverifikasi, void/cancel, rekonsiliasi berkala), shift, dashboard, dan laporan penjualan sudah diimplementasikan. Realtime masih berupa rancangan untuk tahap berikutnya. QRIS hanya tersedia bila bisnis punya koneksi Midtrans aktif; cafe tanpa koneksi aktif menampilkan `payment_methods` kosong dan checkout `tunai` tetap ditolak `409 PAYMENT_METHOD_UNAVAILABLE`. [Panduan lokal](../README.md) · [PRD](PRD.md) · [Desain backend](BACKEND-DESIGN.md)
 
 ## 1. URL, autentikasi, dan format
 
@@ -9,9 +9,10 @@
 | API bisnis (semua path pada tabel di bawah) | `{{supabase_url}}/functions/v1/pos-api/v1` |
 | Supabase Auth | `{{supabase_url}}/auth/v1` |
 | Webhook Midtrans (khusus gateway) | `{{supabase_url}}/functions/v1/midtrans-webhook` |
+| Rekonsiliasi QRIS (internal) | `{{supabase_url}}/functions/v1/reconcile-qris` |
 
 - Kirim `Content-Type: application/json` untuk request yang berisi JSON. Kirim `apikey: {{publishable_key}}` untuk Auth/API bisnis. User kasir/staf juga mengirim `Authorization: Bearer {{access_token}}`. FE login/logout dan mengelola sesi lewat SDK Supabase Auth.
-- Endpoint pelanggan tidak perlu login. `table_token` dikirim di body untuk melihat menu dan checkout. Untuk status dan "Saya di kasir", kirim `X-Order-Token: {{order_token}}`; tidak perlu nomor order di URL. Konfigurasi CORS mengizinkan origin FE dan header yang disebut di sini. Webhook Midtrans menggunakan verifikasi khusus gateway dan tidak meminta API key atau JWT Supabase.
+- Endpoint pelanggan tidak perlu login. `table_token` dikirim di body untuk melihat menu dan checkout. Untuk status dan "Saya di kasir", kirim `X-Order-Token: {{order_token}}`; tidak perlu nomor order di URL. Konfigurasi CORS mengizinkan origin FE dan header yang disebut di sini. Webhook Midtrans memakai verifikasi signature gateway tanpa API key atau JWT Supabase. `reconcile-qris` bukan untuk FE dan hanya menerima `Authorization: Bearer <service_role_key>` dari penjadwal internal.
 - Field mengikuti `snake_case`; ID berupa UUID, tanggal bisnis `YYYY-MM-DD` (WIB), timestamp ISO 8601, uang berupa angka integer dalam Rupiah. `order_no` berupa angka; API menyediakan `order_label` untuk label `#0028`. `paid_at`, `expires_at`, dan field opsional yang belum diketahui bernilai `null`.
 - Respons bisnis sukses: `{ "data": … }`. Respons daftar: `{ "data": { "items": [], "next_cursor": null } }`. List menerima `limit` (default 25, maksimal 100) dan `cursor` dari halaman sebelumnya. Cursor opaque terikat filter; ganti filter → buang cursor. Filter `from` dan `to` berupa tanggal WIB inklusif.
 - Respons error: `{ "error": { "code": "ITEM_UNAVAILABLE", "message": "Salah satu menu sudah tidak tersedia." } }`. FE memakai `code` untuk percabangan; `message` untuk tampilan. Respons Auth, Storage, dan webhook mengikuti format masing-masing.
@@ -28,6 +29,8 @@
 | `429` | `RATE_LIMITED` (ikuti `Retry-After`) |
 | `503` | `SERVICE_UNAVAILABLE` saat request belum dapat diproses; ulangi checkout dengan key yang sama |
 
+Webhook Midtrans membalas `200` untuk notifikasi valid maupun notifikasi tidak valid/no-op tanpa mengubah data, dan `503` untuk gangguan sementara agar Midtrans mengirim ulang notifikasi. Rekonsiliasi mengembalikan `401` bila bearer salah, `405` untuk selain `POST`, dan `200` dengan ringkasan `{ ok, claimed, processed, completed }` saat berhasil.
+
 ## 2. Pelanggan dan checkout walk-in
 
 | Akses | Method dan path | Input | Hasil |
@@ -38,7 +41,7 @@
 | Pelanggan | `POST /order-status/request-cashier` | `X-Order-Token`, tanpa body | `{ cashier_requested_at }`; `200`, percobaan ulang tidak mengirim event kedua |
 | Kasir | `POST /orders/walk-in` | `{ client_order_id, payment_method, items }` | Bentuk respons dan kode status checkout yang sama; `table` bernilai `null` |
 
-`business = { id, name, kind }`, `table = { id, label, zone }`. `outlets` dalam hasil menu adalah array `{ id, name, categories: [{ id, name, items: [{ id, name, description, price, image_url }] }] }`. Daftar `payment_methods` berisi `tunai` dan/atau `qris` sesuai aturan bisnis dan kesiapan konfigurasi, dan dapat kosong bila QRIS cafe belum aktif.
+`business = { id, name, kind }`, `table = { id, label, zone }`. `outlets` dalam hasil menu adalah array `{ id, name, categories: [{ id, name, items: [{ id, name, description, price, image_url }] }] }`. Daftar `payment_methods` berisi `tunai` dan/atau `qris`: kantin selalu punya `tunai`, cafe hanya `qris`, dan `qris` muncul untuk keduanya hanya bila bisnis punya koneksi Midtrans aktif. Bila koneksi cafe belum aktif, daftar dapat kosong.
 
 Contoh checkout tunai lintas dua outlet:
 
@@ -84,8 +87,8 @@ Contoh checkout tunai lintas dua outlet:
 **Aturan integrasi FE:**
 
 - Buat `client_order_id` acak sekali per checkout yang disengaja. Simpan untuk retry setelah timeout. Jangan kirim harga atau total dari FE. Gunakan `order_token` untuk membuka kembali status order, dan simpan hanya pada perangkat pelanggan yang melakukan checkout; jangan masukkan ke analytics atau log.
-- Untuk QRIS, `payment.method = qris`. Saat tagihan siap, `payment.status = pending`, `qr_image_url` berisi URL HTTPS dan `expires_at` berisi batas dari gateway. Saat `202` atau `payment.status = creating`, `qr_image_url` bisa `null`; tampilkan penyiapan pembayaran dan ambil `GET /order-status`. `GET /order-status` mengembalikan `{ order, realtime_topic }` tanpa mengulang `order_token`; status sub-order pelanggan berupa `{ id, outlet_name, status }`.
-- Status order: `menunggu_bayar`, `lunas`, `dibatalkan`, `kedaluwarsa`. Status pembayaran publik: `creating`, `pending`, `paid`, `cancelled`, `expired`, `failed`. Tagihan yang sedang diverifikasi atau dibatalkan tetap menunggu sampai gateway memberi hasil final. Jangan mengubah status order dari timer atau dari tampilan aplikasi pembayaran.
+- Untuk QRIS, `payment.method = qris`. Checkout QRIS baru mewajibkan shift kasir aktif (`409 SHIFT_REQUIRED`). Saat tagihan siap, `payment.status = pending`, `qr_image_url` berisi URL HTTPS, dan `expires_at` berisi batas dari gateway (target 10 menit). Saat `202` atau `payment.status = creating`, `qr_image_url` dan `expires_at` bisa `null`; tampilkan penyiapan pembayaran dan ambil `GET /order-status` memakai `order_token`. Retry dengan `client_order_id` yang sama memakai referensi merchant yang sama dan tidak boleh membuat charge baru; FE tidak perlu membuat order kedua. `GET /order-status` mengembalikan `{ order, realtime_topic }` tanpa mengulang `order_token`; status sub-order pelanggan berupa `{ id, outlet_name, status }`.
+- Status order: `menunggu_bayar`, `lunas`, `dibatalkan`, `kedaluwarsa`. Status pembayaran publik: `creating`, `pending`, `paid`, `cancelled`, `expired`, `failed`. Tagihan yang sedang diverifikasi atau dibatalkan tetap menunggu sampai gateway memberi hasil final. Jangan mengubah status order dari timer atau dari tampilan aplikasi pembayaran; timer habis hanya menghentikan tampilan QR lokal, status baru berubah setelah verifikasi provider (`expire`, `cancel`, `deny`, `failure`, atau `settlement`).
 - Untuk tunai, tampilkan label, tanggal, meja, daftar item dan total; tombol **Saya di kasir** hanya untuk order tunai yang menunggu. Kasir mendapatkan order yang sudah dibuat; pelanggan tidak perlu menunjukkan barcode tambahan.
 
 ## 3. Kasir dan staf outlet
@@ -95,7 +98,7 @@ Contoh checkout tunai lintas dua outlet:
 1. `GET /health` → `200 { "data": { "status": "ok" } }`. Endpoint ini hanya memeriksa fungsi HTTP. Alias tanpa versi: `/functions/v1/pos-api/health`.
 2. Daftar dengan Supabase Auth, verifikasi email, lalu login. `user_metadata.name` opsional untuk nama tampilan kasir; jika kosong, gunakan nama bisnis. Izin akses selalu ditentukan backend.
 3. Setelah registrasi kasir, panggil `POST /business/onboarding` dengan `{ "name": "Kantin Melati", "kind": "kantin" }`. Nama 1–120 karakter setelah spasi di tepi dihapus, `kind` opsional. Hasil sukses `200`, termasuk jika request yang sama dikirim ulang. Nama atau jenis bisnis yang berbeda pada percobaan berikutnya menghasilkan `409 IDEMPOTENCY_CONFLICT`. Staf atau akun nonaktif mendapat `403`.
-4. Saat login biasa, panggil `GET /me`. Akun yang belum menjalani onboarding dan akun nonaktif menerima `403 FORBIDDEN`. Tampilkan alur pendaftaran bisnis hanya untuk calon kasir. Jangan kirim `business_id` atau `role`. `payment_methods` untuk kantin berisi `["tunai"]` dan untuk cafe `[]` sampai merchant QRIS aktif.
+4. Saat login biasa, panggil `GET /me`. Akun yang belum menjalani onboarding dan akun nonaktif menerima `403 FORBIDDEN`. Tampilkan alur pendaftaran bisnis hanya untuk calon kasir. Jangan kirim `business_id` atau `role`. `payment_methods` untuk kantin berisi `["tunai", "qris"]` bila koneksi Midtrans aktif, dan untuk cafe berisi `["qris"]`; tanpa koneksi aktif kantin hanya `["tunai"]` dan cafe `[]`.
 
 **Akun dan master data**
 
@@ -116,7 +119,7 @@ Gunakan `PATCH` dengan hanya field yang berubah dan minimal satu field. Pada `PO
 
 - Label meja unik per bisnis; label duplikat menghasilkan `409 ALREADY_EXISTS`. Mematikan meja atau merotasi token membuat token lama ditolak `404 TABLE_NOT_FOUND` oleh `POST /menu/resolve`.
 - Akun staf hanya untuk bisnis `kantin`: cafe mendapat `403 FORBIDDEN`. Email, outlet, atau akun staf yang sudah terpakai menghasilkan `409 ALREADY_EXISTS`. Satu outlet maksimal satu akun staf. Email disimpan dalam huruf kecil; `initial_password` 8–72 byte dan tidak pernah dikembalikan. Menonaktifkan staf (`is_active: false`) melarang login Auth sekaligus memutus akses JWT lama; mengaktifkan kembali memulihkan login. Bila pembuatan akun Auth gagal ditautkan, akun yatim dibersihkan atau dilanjutkan aman saat request diulang.
-- `POST /menu/resolve` tidak memerlukan JWT dan hanya mengembalikan bisnis/meja aktif, outlet aktif, kategori aktif, serta item aktif dan tersedia. Bila QRIS belum aktif, `payment_methods` bisa kosong untuk cafe; kantin selalu memuat `tunai`.
+- `POST /menu/resolve` tidak memerlukan JWT dan hanya mengembalikan bisnis/meja aktif, outlet aktif, kategori aktif, serta item aktif dan tersedia. `qris` hanya disertakan bila koneksi Midtrans bisnis aktif; bila belum, `payment_methods` bisa kosong untuk cafe sedangkan kantin selalu memuat `tunai`.
 
 **Transaksi, outlet, dashboard**
 
@@ -125,7 +128,7 @@ Gunakan `PATCH` dengan hanya field yang berubah dan minimal satu field. Pada `PO
 | Kasir | `GET /orders` | Filter `status`, `payment_method`, `outlet_id`, `from`, `to`, `order_no` (exact, menerima `28` atau `#0028`). Row adalah ringkasan order tanpa `items`, `sub_orders`, token atau QR image. Tanggal filter berdasarkan tanggal order; antrian tunai mengurutkan yang menekan "Saya di kasir" terlebih dahulu. |
 | Kasir | `GET /orders/{order_id}` | Detail `{ order }` seperti contoh checkout, tanpa `order_token`, dengan status lengkap sub-order dan alasan pembatalan/penolakan bila ada. |
 | Kasir | `POST /orders/{order_id}/confirm-cash-payment` | Tanpa body → `{ order }` setelah lunas. Metode harus `tunai` dan shift aktif. |
-| Kasir | `POST /orders/{order_id}/void` | `{ reason }` → `{ order }`. `202` untuk QRIS jika konfirmasi gateway masih ditunggu. |
+| Kasir | `POST /orders/{order_id}/void` | `{ reason }` → `{ order }`. Tunai langsung `200` `dibatalkan`. QRIS hanya untuk order `menunggu_bayar`: `200` bila gateway sudah mengonfirmasi cancel, atau bila pembayaran settlement menang balapan (`lunas`); `202` selama permintaan cancel belum final. |
 | Kasir | `GET /orders/{order_id}/receipt` | Data order lunas: `business_name`, nomor/tanggal, meja/sumber, `items`, `total`, `payment_method`, `paid_at`, `cashier_name` (`null` untuk QRIS otomatis). FE mencetak struk. |
 | Kasir/staf | `GET /outlets/{outlet_id}/sub-orders` | Filter `status`, `from`, `to` berdasarkan tanggal pembayaran. Satu endpoint untuk antrian (`masuk`, `diproses`, `siap`) dan riwayat (`selesai`, `ditolak`); `status` boleh berisi beberapa nilai dipisah koma. |
 | Kasir/staf | `GET /sub-orders/{sub_order_id}` | Detail sub-order. Staf tidak menerima rincian item/pembayaran order induk. |
@@ -136,14 +139,20 @@ Gunakan `PATCH` dengan hanya field yang berubah dan minimal satu field. Pada `PO
 | Kasir | `GET /reports/sales` | `from`, `to` wajib berdasarkan tanggal pembayaran; `outlet_id` opsional. Respons agregat penerimaan bruto dan `outlet_sales`. |
 
 - **Sub-order:** `{ id, outlet_id, outlet_name, order_no, order_label, order_date, order_type, table_label, status, total, paid_at, updated_at, rejection_reason, items }`. `items` berisi `{ name, qty, unit_price, subtotal }`. Nilai `table_label` kosong untuk walk-in.
-- **Shift:** `{ id, opened_at, closed_at, opening_cash, expected_cash, actual_cash, difference, cash_received, qris_received, paid_order_count }`, dengan `difference = actual_cash - expected_cash` saat ditutup. QRIS menyusul ke shift asal setelah settlement.
+- **Shift:** `{ id, opened_at, closed_at, opening_cash, expected_cash, actual_cash, difference, cash_received, qris_received, paid_order_count }`, dengan `difference = actual_cash - expected_cash` saat ditutup. QRIS dihitung pada `qris_received` dan `paid_order_count`; settlement QRIS yang terlambat tetap masuk ke shift asal walaupun shift sudah ditutup, tanpa mengubah `actual_cash` atau selisih kas fisik.
 - **Dashboard:** `{ date, gross_received: { cash, qris }, outlet_revenue, order_count, unpaid_order_count, active_sub_orders_by_outlet: [{ outlet_id, outlet_name, count }], unavailable_items: [{ id, name, outlet_id }], active_shift }`. Angka penerimaan/omzet berdasarkan hari pembayaran; jumlah order harian berdasarkan tanggal order; `unpaid_order_count` dan sub-order aktif dapat mencakup carry-over. `active_shift` berisi bentuk shift atau `null`.
 - **Laporan:** `{ from, to, gross_received: { cash, qris }, outlet_sales: [{ outlet_id, outlet_name, revenue, sub_order_count }] }`. Filter outlet menyaring bagian `outlet_sales`; `gross_received` tetap total bisnis dalam periode karena satu pembayaran bisa memuat beberapa outlet. Gunakan `/orders` untuk riwayat transaksi.
 - Kasir dan staf membaca ulang data yang berubah setelah menerima event Realtime. Cakupan topik dan nama event ada di [spesifikasi Realtime](BACKEND-DESIGN.md#5-realtime). Otorisasi tetap diperlukan walaupun FE sudah mengarahkan akun ke layar yang sesuai.
 
+**Webhook dan rekonsiliasi QRIS**
+
+- `POST {{supabase_url}}/functions/v1/midtrans-webhook` menerima notifikasi JSON Midtrans tanpa `apikey`/JWT Supabase. Handler memverifikasi SHA512 dari `order_id + status_code + gross_amount + server key`, mencocokkan referensi merchant, `merchant_id`, metode `qris`, mata uang `IDR`, `transaction_id` bila ada, dan nominal tepat. Status final diambil dari Get Status Midtrans (server-ke-server), lalu diterapkan idempoten: `settlement` → order `lunas` + sub-order per outlet; `expire` → `kedaluwarsa`; `cancel`/`deny` → `dibatalkan`; `failure` → `failed` + `dibatalkan`. Notifikasi tidak valid, duplikat, atau usang dibalas `200` tanpa mengubah data atau menimpa status final; gangguan sementara Get Status/RPC dibalas `503` agar Midtrans mengirim ulang. Konflik status dicatat di `private.payment_events` untuk rekonsiliasi manual.
+- `POST {{supabase_url}}/functions/v1/reconcile-qris` memakai bearer service role dan dipanggil otomatis tiap menit oleh pg_cron/pg_net di Supabase. Endpoint mengambil pembayaran QRIS `creating`/`pending` yang jatuh tempo (`next_reconcile_at`), mengecek Get Status, memulihkan tagihan yang belum sempat dibuat atau QR/expiry yang belum lengkap, dan meneruskan permintaan cancel yang masih tertunda. Handler tidak membuat charge kedua untuk referensi merchant yang sama.
+- Untuk Sandbox staging: deploy fungsi, simpan `MIDTRANS_SERVER_KEY`, aktifkan satu koneksi Midtrans di `private.payment_connections`, daftarkan URL webhook di dashboard Midtrans, dan isi Vault `multipos_functions_url` serta `multipos_service_role_key`. Jangan pernah mencetak atau meng-commit nilai secret.
+
 ## 4. Verifikasi dengan Postman sebelum FE siap
 
-Gunakan environment lokal (umumnya `http://127.0.0.1:54321` setelah `supabase start`) untuk Auth, data master dan tunai. Gunakan proyek staging untuk webhook Midtrans Sandbox yang perlu URL HTTPS publik. Simpan `supabase_url`, `publishable_key`, token sesi per akun, `table_token`, `order_token`, ID fixture, dan `client_order_id` sebagai variabel environment lokal. Koleksi yang diekspor hanya berisi placeholder, tanpa password, server key, atau service-role key.
+Gunakan environment lokal (umumnya `http://127.0.0.1:54321` setelah `supabase start`) untuk Auth, data master dan tunai. Gunakan proyek staging untuk webhook Midtrans Sandbox yang perlu URL HTTPS publik; aktifkan koneksi Midtrans dan daftarkan `https://<project-ref>.supabase.co/functions/v1/midtrans-webhook` sebagai Notification URL. Simpan `supabase_url`, `publishable_key`, token sesi per akun, `table_token`, `order_token`, ID fixture, dan `client_order_id` sebagai variabel environment lokal. Koleksi yang diekspor hanya berisi placeholder, tanpa password, server key, atau service-role key.
 
 **Login dan membuka shift**
 

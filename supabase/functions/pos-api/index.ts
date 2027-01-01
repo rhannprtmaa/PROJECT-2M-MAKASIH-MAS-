@@ -19,4 +19,5 @@ Deno.serve(createHandler({
   serviceKey,
   storagePublicUrl: `${url}/storage/v1/object/public/menu-images`,
   origins: origins.split(",").map((origin) => origin.trim()).filter(Boolean),
+  getSecret: (name) => Deno.env.get(name),
 }));

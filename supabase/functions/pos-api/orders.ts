@@ -1,4 +1,14 @@
 import type { RequestContext, Route, RpcResult } from "./context.ts";
+import {
+  type GatewayConfigSource,
+  parsePaymentContext,
+} from "../_shared/midtrans.ts";
+import {
+  cancelAndVerifyQris,
+  getQrisPaymentContext,
+  processQrisCharge,
+} from "../_shared/qris.ts";
+import type { RpcCall } from "../_shared/service-rpc.ts";
 import { isRecord, isUuid, pageOffset, parsePagination } from "./validation.ts";
 import {
   ORDER_STATUSES,
@@ -34,14 +44,143 @@ function orderToken(ctx: RequestContext): string | null {
   return token.length > 0 ? token : null;
 }
 
-function checkoutResponse(ctx: RequestContext, result: RpcResult): Response {
+function serviceCall(ctx: RequestContext): RpcCall {
+  return async (name, args) => {
+    const result = await ctx.rpcService(name, args);
+    return result.ok
+      ? { ok: true, data: result.data }
+      : { ok: false, code: result.code, message: result.message };
+  };
+}
+
+function gatewayConfig(ctx: RequestContext): GatewayConfigSource {
+  return {
+    getSecret: ctx.config.getSecret,
+    midtransBaseUrl: ctx.config.midtransBaseUrl,
+    midtransPublicBaseUrl: ctx.config.midtransPublicBaseUrl,
+    midtransTimeoutMs: ctx.config.midtransTimeoutMs,
+    request: ctx.request,
+  };
+}
+
+function paymentStatusOf(order: Record<string, unknown> | null): string | null {
+  if (!order || !isRecord(order.payment)) return null;
+  return typeof order.payment.status === "string" ? order.payment.status : null;
+}
+
+function qrisPaymentReady(order: Record<string, unknown> | null): boolean {
+  if (!order || !isRecord(order.payment)) return false;
+  const payment = order.payment;
+  return payment.status === "pending" &&
+    typeof payment.qr_image_url === "string" &&
+    /^https:\/\/\S+$/.test(payment.qr_image_url) &&
+    typeof payment.expires_at === "string";
+}
+
+async function fetchPublicOrder(
+  ctx: RequestContext,
+  orderToken: unknown,
+  fallback: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  if (typeof orderToken === "string" && orderToken.length > 0) {
+    const result = await ctx.rpc("get_order_status", { p_order_token: orderToken }, false);
+    if (result.ok && isRecord(result.data) && isRecord(result.data.order)) {
+      return result.data.order;
+    }
+  }
+  return fallback;
+}
+
+async function qrisCheckoutResponse(
+  ctx: RequestContext,
+  replay: boolean,
+  orderToken: unknown,
+  originalOrder: Record<string, unknown>,
+): Promise<Response> {
+  if (typeof originalOrder.id !== "string") return ctx.fail("SERVICE_UNAVAILABLE");
+  const orderId = originalOrder.id;
+  const call = serviceCall(ctx);
+  let order: Record<string, unknown> = originalOrder;
+
+  if (paymentStatusOf(originalOrder) === "creating") {
+    const claim = await call("claim_qris_creating_payment", {
+      p_order_id: orderId,
+      p_lease_seconds: 120,
+    });
+    const context = claim.ok && claim.data !== null
+      ? parsePaymentContext(claim.data)
+      : null;
+    if (context) {
+      // Retries check the provider status before sending another charge for
+      // the same merchant reference.
+      const mutation = await processQrisCharge(
+        call,
+        gatewayConfig(ctx),
+        context,
+        "charge",
+        replay,
+      );
+      if (mutation.ok && mutation.order) {
+        order = mutation.order;
+      } else {
+        order = await fetchPublicOrder(ctx, orderToken, originalOrder);
+      }
+    } else {
+      order = await fetchPublicOrder(ctx, orderToken, originalOrder);
+    }
+  }
+
+  const status = paymentStatusOf(order);
+  let httpStatus = replay ? 200 : 201;
+  if (status === "creating" || (status === "pending" && !qrisPaymentReady(order))) {
+    httpStatus = 202;
+  }
+  return ctx.json({ order_token: orderToken, order }, httpStatus);
+}
+
+async function checkoutResponse(
+  ctx: RequestContext,
+  result: RpcResult,
+  method: "tunai" | "qris",
+): Promise<Response> {
   if (!result.ok) return ctx.fail(result.code, result.message);
-  if (!isRecord(result.data)) return ctx.fail("SERVICE_UNAVAILABLE");
+  if (!isRecord(result.data) || !isRecord(result.data.order)) {
+    return ctx.fail("SERVICE_UNAVAILABLE");
+  }
   const replay = result.data.replay === true;
-  return ctx.json(
-    { order_token: result.data.order_token, order: result.data.order },
-    replay ? 200 : 201,
-  );
+  if (method === "tunai") {
+    return ctx.json(
+      { order_token: result.data.order_token, order: result.data.order },
+      replay ? 200 : 201,
+    );
+  }
+  return await qrisCheckoutResponse(ctx, replay, result.data.order_token, result.data.order);
+}
+
+async function completeQrisVoid(
+  ctx: RequestContext,
+  orderId: string,
+  requestData: unknown,
+): Promise<Response> {
+  const call = serviceCall(ctx);
+  const context = await getQrisPaymentContext(call, orderId);
+  let mutationOrder: unknown = null;
+  if (context) {
+    const mutation = await cancelAndVerifyQris(call, gatewayConfig(ctx), context);
+    if (mutation.order) mutationOrder = mutation.order;
+  }
+  const detail = await ctx.rpc("get_order", { p_order_id: orderId });
+  let order: unknown = null;
+  if (detail.ok && isRecord(detail.data) && isRecord(detail.data.order)) {
+    order = detail.data.order;
+  } else if (mutationOrder !== null) {
+    order = mutationOrder;
+  } else if (isRecord(requestData)) {
+    order = requestData.order ?? null;
+  }
+  if (!isRecord(order)) return ctx.fail("SERVICE_UNAVAILABLE");
+  const status = typeof order.status === "string" ? order.status : null;
+  return ctx.json({ order }, status === "menunggu_bayar" ? 202 : 200);
 }
 
 function optionalEnum<T extends string>(
@@ -128,7 +267,7 @@ export const orderRoutes: Route[] = [
           p_method: input.payment_method,
           p_items: input.items,
         }, false);
-        return checkoutResponse(ctx, result);
+        return await checkoutResponse(ctx, result, input.payment_method);
       },
     },
   },
@@ -145,7 +284,7 @@ export const orderRoutes: Route[] = [
           p_method: input.payment_method,
           p_items: input.items,
         });
-        return checkoutResponse(ctx, result);
+        return await checkoutResponse(ctx, result, input.payment_method);
       },
     },
   },
@@ -239,10 +378,18 @@ export const orderRoutes: Route[] = [
         if (raw instanceof Response) return raw;
         const input = parseVoidInput(raw);
         if (!input) return ctx.fail("VALIDATION_ERROR");
-        return rpcJson(
-          ctx,
-          await ctx.rpc("void_cash_order", { p_order_id: id, p_reason: input.reason }),
-        );
+        const request = await ctx.rpc("request_qris_cancellation", {
+          p_order_id: id,
+          p_reason: input.reason,
+        });
+        if (request.ok) return await completeQrisVoid(ctx, id, request.data);
+        if (request.code === "PAYMENT_METHOD_UNAVAILABLE") {
+          return rpcJson(
+            ctx,
+            await ctx.rpc("void_cash_order", { p_order_id: id, p_reason: input.reason }),
+          );
+        }
+        return ctx.fail(request.code, request.message);
       },
     },
   },

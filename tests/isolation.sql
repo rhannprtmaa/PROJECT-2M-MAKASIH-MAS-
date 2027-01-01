@@ -71,10 +71,26 @@ begin
     'public.get_order(uuid)'::regprocedure,
     'public.get_receipt(uuid)'::regprocedure,
     'public.get_dashboard()'::regprocedure,
-    'public.get_sales_report(date,date,uuid)'::regprocedure
+    'public.get_sales_report(date,date,uuid)'::regprocedure,
+    'public.request_qris_cancellation(uuid,text)'::regprocedure
   ]::regprocedure[] loop
     assert not has_function_privilege('anon', func, 'execute'), 'Anon execute: ' || func;
     assert has_function_privilege('authenticated', func, 'execute'), 'Missing execute: ' || func;
+  end loop;
+  foreach func in array array[
+    'public.get_qris_payment_context(uuid)'::regprocedure,
+    'public.get_qris_payment_by_ref(text)'::regprocedure,
+    'public.claim_qris_creating_payment(uuid,integer)'::regprocedure,
+    'public.claim_qris_reconcile(integer,integer)'::regprocedure,
+    'public.apply_qris_status(uuid,jsonb)'::regprocedure,
+    'public.record_qris_failure(uuid,text,text,boolean)'::regprocedure,
+    'public.cancel_uncreated_qris_payment(uuid)'::regprocedure
+  ]::regprocedure[] loop
+    assert not has_function_privilege('anon', func, 'execute'), 'Anon service RPC: ' || func;
+    assert not has_function_privilege('authenticated', func, 'execute'),
+      'Authenticated service RPC: ' || func;
+    assert has_function_privilege('service_role', func, 'execute'),
+      'Missing service_role execute: ' || func;
   end loop;
   foreach func in array array[
     'public.resolve_menu(text)'::regprocedure,
@@ -87,14 +103,23 @@ begin
   end loop;
   foreach func in array array[
     'private.require_rupiah(bigint)'::regprocedure,
+    'private.require_payment_method(uuid,text)'::regprocedure,
     'private.shift_summary(public.shifts)'::regprocedure,
     'private.create_order_core(uuid,public.order_type,uuid,uuid,text,jsonb)'::regprocedure,
+    'private.qris_context(public.payments)'::regprocedure,
+    'private.qris_backoff(boolean,integer)'::regprocedure,
     'private.finalize_order_payment(public.orders,timestamptz)'::regprocedure
   ]::regprocedure[] loop
     assert not has_function_privilege('anon', func, 'execute'), 'Anon private execute: ' || func;
     assert not has_function_privilege('authenticated', func, 'execute'),
       'Authenticated private execute: ' || func;
   end loop;
+  if to_regprocedure('private.enqueue_qris_reconcile()') is not null then
+    assert not has_function_privilege('anon', 'private.enqueue_qris_reconcile()'::regprocedure,
+      'execute');
+    assert not has_function_privilege('authenticated', 'private.enqueue_qris_reconcile()'::regprocedure,
+      'execute');
+  end if;
   assert exists (select 1 from storage.buckets where id = 'menu-images' and public
     and file_size_limit = 2000000 and allowed_mime_types = array['image/jpeg','image/png','image/webp']);
 
@@ -111,6 +136,12 @@ begin
 
   insert into private.payment_connections (business_id, environment, merchant_id, secret_ref, is_active)
     values (cafe, 'sandbox', 'test', 'TEST_REF', true);
+  assert private.require_payment_method(cafe, 'qris') = 'qris';
+  begin
+    perform private.require_payment_method(kantin, 'qris');
+    raise exception 'QRIS allowed without an active Midtrans connection';
+  exception when sqlstate 'PT409' then null;
+  end;
   insert into public.shifts (business_id, cashier_id, opening_cash)
     values (kantin, '10000000-0000-4000-8000-000000000001', 50000) returning id into shift;
   begin

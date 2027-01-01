@@ -5,6 +5,10 @@ export interface Config {
   authUrl?: string;
   serviceKey?: string;
   storagePublicUrl?: string;
+  getSecret?: (name: string) => string | undefined;
+  midtransBaseUrl?: string;
+  midtransPublicBaseUrl?: string;
+  midtransTimeoutMs?: number;
 }
 
 export const errors = {
@@ -49,6 +53,7 @@ export interface RequestContext {
   json: (data: unknown, status?: number) => Response;
   readJson: (maxBytes?: number) => Promise<JsonRead>;
   rpc: (name: string, args: Record<string, unknown>, withAuth?: boolean) => Promise<RpcResult>;
+  rpcService: (name: string, args: Record<string, unknown>) => Promise<RpcResult>;
   admin: (method: string, path: string, body?: unknown) => Promise<AdminResult>;
   imageUrl: (path: string | null | undefined) => string | null;
 }

@@ -1,7 +1,7 @@
 // Uses the local seed only. Never send the demo password to a hosted project.
 import { strict as assert } from "node:assert";
 import { execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 const base = "http://127.0.0.1:54321";
 const api = "/functions/v1/pos-api/v1";
@@ -19,6 +19,10 @@ function localKey() {
 }
 const apikey = process.env.MULTIPOS_LOCAL_KEY || localKey();
 assert.ok(apikey, "Tidak menemukan publishable key Supabase lokal.");
+const qrisMockAvailable = await fetch(`${base}/__test/mock`, {
+  redirect: "error",
+  signal: AbortSignal.timeout(5000),
+}).then((res) => res.ok).catch(() => false);
 
 async function call(path, token, body, expected = 200, method, extraHeaders = {}) {
   const headers = { apikey, "Content-Type": "application/json", ...extraHeaders };
@@ -68,8 +72,8 @@ const [k, c, sa, sb] = await Promise.all(
 assert.equal(k.role, "kasir");
 assert.equal(k.business.kind, "kantin");
 assert.equal(c.business.kind, "cafe");
-assert.deepEqual(k.payment_methods, ["tunai"]);
-assert.deepEqual(c.payment_methods, []);
+assert.deepEqual(k.payment_methods, qrisMockAvailable ? ["tunai", "qris"] : ["tunai"]);
+assert.deepEqual(c.payment_methods, qrisMockAvailable ? ["qris"] : []);
 assert.notEqual(k.business.id, c.business.id);
 assert.deepEqual(sa.business, k.business);
 assert.equal(sa.role, "staf_outlet");
@@ -266,7 +270,10 @@ const resolved = (await post(`${api}/menu/resolve`, null, {
 })).data;
 assert.deepEqual(resolved.business, k.business);
 assert.deepEqual(resolved.table, { id: table1.id, label: "Meja 01", zone: null });
-assert.deepEqual(resolved.payment_methods, ["tunai"]);
+assert.deepEqual(
+  resolved.payment_methods,
+  qrisMockAvailable ? ["tunai", "qris"] : ["tunai"],
+);
 const mealOutlet = resolved.outlets.find((outlet) => outlet.id === outletA);
 const drinkOutlet = resolved.outlets.find((outlet) => outlet.id === outletB);
 assert.ok(mealOutlet && drinkOutlet);
@@ -463,7 +470,7 @@ assert.equal(
     client_order_id: randomUUID(),
     payment_method: "qris",
   }, 409)).error.code,
-  "PAYMENT_METHOD_UNAVAILABLE",
+  qrisMockAvailable ? "SHIFT_REQUIRED" : "PAYMENT_METHOD_UNAVAILABLE",
 );
 await post(`${api}/menu/resolve`, null, { table_token: rotated.table_token });
 
@@ -788,7 +795,7 @@ assert.equal((await post(`${api}/orders/walk-in`, cafe, cafeWalkIn, 409)).error.
 assert.equal(
   (await post(`${api}/orders/walk-in`, cafe, { ...cafeWalkIn, payment_method: "qris" }, 409))
     .error.code,
-  "PAYMENT_METHOD_UNAVAILABLE",
+  qrisMockAvailable ? "SHIFT_REQUIRED" : "PAYMENT_METHOD_UNAVAILABLE",
 );
 const o3Client = randomUUID();
 const o3Body = {
@@ -1146,3 +1153,945 @@ await call(
   400,
 );
 console.log("OK: shift, checkout, tunai, sub-order, struk, dashboard, dan laporan Tahap 3.");
+
+if (!qrisMockAvailable) {
+  console.log("SKIP: skenario QRIS end-to-end memakai mock gateway di npm run test:lite.");
+} else {
+await (async () => {
+// Stage 4: Midtrans QRIS against the local mock gateway.
+const midtransKey = process.env.MULTIPOS_MIDTRANS_KEY;
+const serviceKey = process.env.MULTIPOS_SERVICE_KEY;
+assert.ok(midtransKey && serviceKey, "Variabel uji QRIS belum tersedia.");
+async function rawCall(path, { method = "POST", body, headers = {} } = {}) {
+  const init = {
+    method,
+    headers: { ...headers },
+    redirect: "error",
+    signal: AbortSignal.timeout(15000),
+  };
+  if (body !== undefined) {
+    init.headers["Content-Type"] = "application/json";
+    init.body = typeof body === "string" ? body : JSON.stringify(body);
+  }
+  const res = await fetch(base + path, init);
+  const text = await res.text();
+  let json = null;
+  try {
+    json = text ? JSON.parse(text) : null;
+  } catch {
+    json = null;
+  }
+  return { status: res.status, body: json, text };
+}
+const mockGet = () => rawCall("/__test/mock", { method: "GET" });
+async function mockSet(body) {
+  const result = await rawCall("/__test/mock", { body });
+  assert.equal(result.status, 200, `mock control: ${result.text}`);
+  return result.body;
+}
+async function inspectPayment(orderId) {
+  const result = await rawCall("/__test/db", { body: { order_id: orderId, action: "inspect" } });
+  assert.equal(result.status, 200, `db inspect: ${result.text}`);
+  return result.body;
+}
+async function makeDue(orderId, only = true) {
+  const result = await rawCall("/__test/db", { body: { order_id: orderId, action: "due", only } });
+  assert.equal(result.status, 200, `db due: ${result.text}`);
+  assert.equal(result.body.updated, true);
+}
+function signMidtrans(orderId, statusCode, grossAmount, key = midtransKey) {
+  return createHash("sha512")
+    .update(`${orderId}${statusCode}${grossAmount}${key}`)
+    .digest("hex");
+}
+function notification(orderId, overrides = {}) {
+  const { signature_key: fixedSignature, signing_key: signingKey, gross_amount, ...rest } =
+    overrides;
+  const fields = {
+    order_id: orderId,
+    status_code: "200",
+    gross_amount: String(gross_amount ?? "16000.00"),
+    payment_type: "qris",
+    merchant_id: "M-MOCK-001",
+    currency: "IDR",
+    transaction_status: "settlement",
+    ...rest,
+  };
+  const signature = fixedSignature ?? signMidtrans(
+    fields.order_id,
+    fields.status_code,
+    fields.gross_amount,
+    signingKey ?? midtransKey,
+  );
+  return { ...fields, signature_key: signature };
+}
+const sendWebhook = (payload) => rawCall("/functions/v1/midtrans-webhook", { body: payload });
+const sendReconcile = (token) =>
+  rawCall("/functions/v1/reconcile-qris", {
+    body: {},
+    headers: token === undefined ? {} : { Authorization: `Bearer ${token}` },
+  });
+const getOrder = async (id, token = kantin) => (await call(`${api}/orders/${id}`, token)).data.order;
+const shiftsFor = async (token) => (await call(`${api}/shifts?limit=50`, token)).data.items;
+
+await mockSet({ reset: true });
+const shift3 = (await post(`${api}/shifts/open`, kantin, { opening_cash: 5000 })).data;
+assert.equal(shift3.qris_received, 0);
+assert.equal(shift3.paid_order_count, 0);
+
+// A final charge rejection fails the payment and cancels the order immediately.
+await mockSet({ charge_mode: "final400" });
+const qFailBody = {
+  client_order_id: randomUUID(),
+  payment_method: "qris",
+  items: [{ menu_item_id: itemA.id, qty: 1 }],
+};
+const qFailRes = await post(`${api}/orders/walk-in`, kantin, qFailBody, 201);
+const qFail = qFailRes.data.order;
+assert.equal(qFail.status, "dibatalkan");
+assert.equal(qFail.payment.status, "failed");
+assert.equal(qFail.payment.qr_image_url, null);
+const qFailDetail = await getOrder(qFail.id);
+assert.equal(qFailDetail.cancellation_reason, "Tagihan QRIS gagal dibuat.");
+assert.ok(qFailDetail.cancelled_at);
+const qFailDb = await inspectPayment(qFail.id);
+assert.equal(qFailDb.payment.status, "failed");
+assert.equal(qFailDb.payment.shift_id, shift3.id);
+assert.match(qFailDb.payment.provider_ref, /^MP-[0-9a-f]{32}$/);
+assert.equal(qFailDb.payment.next_reconcile_at, null);
+assert.deepEqual(qFailDb.events, [
+  { source: "charge", provider_status: "rejected", outcome: "rejected" },
+]);
+assert.equal((await mockGet()).body.counters.charge, 1);
+const qFailReplay = await post(`${api}/orders/walk-in`, kantin, qFailBody, 200);
+assert.equal(qFailReplay.data.order.id, qFail.id);
+assert.equal(qFailReplay.data.order.payment.status, "failed");
+assert.equal((await mockGet()).body.counters.charge, 1);
+assert.equal((await orderStatus(qFailRes.data.order_token)).data.order.status, "dibatalkan");
+assert.equal((await call(`${api}/shifts/current`, kantin)).data.qris_received, 0);
+assert.equal((await call(`${api}/shifts/current`, kantin)).data.paid_order_count, 0);
+
+// Happy path: pending QRIS bill, verification of charge payload, replay, and QR display.
+await mockSet({ reset: true });
+const qHappyBody = {
+  table_token: rotated.table_token,
+  client_order_id: randomUUID(),
+  payment_method: "qris",
+  items: [{ menu_item_id: itemA.id, qty: 2 }, { menu_item_id: itemB.id, qty: 1 }],
+};
+const qHappyRes = await post(`${api}/orders/checkout`, null, qHappyBody, 201);
+const qHappy = qHappyRes.data.order;
+assert.equal(qHappy.status, "menunggu_bayar");
+assert.equal(qHappy.total, 40000);
+assert.equal(qHappy.payment.method, "qris");
+assert.equal(qHappy.payment.status, "pending");
+assert.match(qHappy.payment.qr_image_url, /^https:\/\/mock\.midtrans\.test\/qr\/mock-tx-\d{4}$/);
+assert.equal(typeof qHappy.payment.expires_at, "string");
+assert.ok(
+  Math.abs(Date.parse(qHappy.payment.expires_at) - (Date.now() + 10 * 60_000)) < 120_000,
+);
+const qHappyDb = await inspectPayment(qHappy.id);
+const qHappyRef = qHappyDb.payment.provider_ref;
+const qHappyTx = qHappyDb.payment.transaction_id;
+assert.match(qHappyTx, /^mock-tx-\d{4}$/);
+assert.equal(qHappyDb.payment.method, "qris");
+assert.equal(qHappyDb.payment.amount, 40000);
+assert.equal(qHappyDb.payment.shift_id, shift3.id);
+assert.equal(qHappyDb.payment.qr_image_url, qHappy.payment.qr_image_url);
+assert.equal(qHappyDb.payment.expires_at, qHappy.payment.expires_at);
+assert.equal(qHappyDb.payment.cancel_requested_at, null);
+assert.equal(qHappyDb.payment.reconcile_attempts, 0);
+assert.equal(typeof qHappyDb.payment.next_reconcile_at, "string");
+assert.deepEqual(qHappyDb.events, [
+  { source: "charge", provider_status: "pending", outcome: "pending" },
+]);
+const mockHappy = (await mockGet()).body;
+assert.equal(mockHappy.counters.charge, 1);
+assert.equal(mockHappy.counters.status, 1);
+assert.equal(mockHappy.counters.cancel, 0);
+assert.equal(mockHappy.charge_requests.length, 1);
+assert.equal(mockHappy.charge_requests[0].authorized, true);
+assert.deepEqual(mockHappy.charge_requests[0].body, {
+  payment_type: "qris",
+  transaction_details: { order_id: qHappyRef, gross_amount: 40000 },
+  qris: { acquirer: "gopay" },
+  custom_expiry: { expiry_duration: 10, unit: "minute" },
+});
+const qHappyReplay = await post(`${api}/orders/checkout`, null, qHappyBody, 200);
+assert.deepEqual(qHappyReplay.data, qHappyRes.data);
+assert.equal((await mockGet()).body.counters.charge, 1);
+const qHappyToken = qHappyRes.data.order_token;
+const qHappyStatus = await orderStatus(qHappyToken);
+assert.deepEqual(qHappyStatus.data.order, qHappy);
+assert.ok(qHappyStatus.data.realtime_topic.startsWith("order-watch:"));
+
+// Webhook verification rejects invalid notifications without touching state.
+assert.equal((await rawCall("/functions/v1/midtrans-webhook", { method: "GET" })).status, 405);
+assert.equal((await rawCall("/functions/v1/midtrans-webhook", { body: "" })).status, 200);
+assert.equal((await rawCall("/functions/v1/midtrans-webhook", { body: "{" })).status, 200);
+const unknownRefHook = await sendWebhook(notification(`MP-${"0".repeat(32)}`, {
+  transaction_id: "mock-tx-unknown",
+  gross_amount: "40000.00",
+}));
+assert.equal(unknownRefHook.status, 200);
+const invalidHooks = [
+  notification(qHappyRef, {
+    transaction_id: qHappyTx,
+    gross_amount: "40000.00",
+    signature_key: "0".repeat(128),
+  }),
+  notification(qHappyRef, {
+    transaction_id: qHappyTx,
+    gross_amount: "40000.00",
+    signing_key: "wrong-server-key",
+  }),
+  notification(qHappyRef, {
+    transaction_id: qHappyTx,
+    gross_amount: "41000.00",
+  }),
+  notification(qHappyRef, {
+    transaction_id: qHappyTx,
+    gross_amount: "40000.00",
+    merchant_id: "M-OTHER",
+  }),
+  notification(qHappyRef, {
+    transaction_id: qHappyTx,
+    gross_amount: "40000.00",
+    payment_type: "gopay",
+  }),
+  notification(qHappyRef, {
+    transaction_id: qHappyTx,
+    gross_amount: "40000.00",
+    currency: "USD",
+  }),
+  notification(qHappyRef, {
+    transaction_id: "other-transaction",
+    gross_amount: "40000.00",
+  }),
+];
+for (const payload of invalidHooks) {
+  const result = await sendWebhook(payload);
+  assert.equal(result.status, 200);
+  assert.equal(result.body.ok, true);
+}
+const qHappyAfterInvalid = await inspectPayment(qHappy.id);
+assert.equal(qHappyAfterInvalid.payment.status, "pending");
+assert.equal(qHappyAfterInvalid.payment.qr_image_url, qHappyDb.payment.qr_image_url);
+assert.equal(qHappyAfterInvalid.payment.next_reconcile_at, qHappyDb.payment.next_reconcile_at);
+assert.deepEqual(qHappyAfterInvalid.events, qHappyDb.events);
+assert.equal((await mockGet()).body.transactions.length, 1);
+
+// A transient status lookup failure asks Midtrans to retry.
+await mockSet({ fail_status: 1 });
+const transientHook = await sendWebhook(notification(qHappyRef, {
+  transaction_id: qHappyTx,
+  transaction_status: "settlement",
+  gross_amount: "40000.00",
+}));
+assert.equal(transientHook.status, 503);
+assert.equal(transientHook.body.ok, false);
+const qHappyAfterTransient = await inspectPayment(qHappy.id);
+assert.equal(qHappyAfterTransient.payment.status, "pending");
+assert.deepEqual(qHappyAfterTransient.events, qHappyDb.events);
+
+// Pending notification, then authoritative settlement, duplicates, stale notices, and conflict.
+const pendingHook = await sendWebhook(notification(qHappyRef, {
+  transaction_id: qHappyTx,
+  transaction_status: "pending",
+  status_code: "201",
+  gross_amount: "40000.00",
+}));
+assert.equal(pendingHook.status, 200);
+const qHappyAfterPending = await inspectPayment(qHappy.id);
+assert.equal(qHappyAfterPending.payment.status, "pending");
+assert.equal(qHappyAfterPending.payment.qr_image_url, qHappy.payment.qr_image_url);
+assert.deepEqual(qHappyAfterPending.events.at(-1), {
+  source: "webhook",
+  provider_status: "pending",
+  outcome: "pending",
+});
+await mockSet({ set_tx: { provider_ref: qHappyRef, status: "settlement" } });
+const settleHook = await sendWebhook(notification(qHappyRef, {
+  transaction_id: qHappyTx,
+  transaction_status: "settlement",
+  gross_amount: "40000.00",
+}));
+assert.equal(settleHook.status, 200);
+const qHappyAfterSettle = await inspectPayment(qHappy.id);
+assert.equal(qHappyAfterSettle.payment.status, "paid");
+assert.equal(typeof qHappyAfterSettle.payment.paid_at, "string");
+assert.equal(qHappyAfterSettle.payment.next_reconcile_at, null);
+assert.deepEqual(qHappyAfterSettle.events.at(-1), {
+  source: "webhook",
+  provider_status: "settlement",
+  outcome: "paid",
+});
+const qHappyDetail = await getOrder(qHappy.id);
+assert.equal(qHappyDetail.status, "lunas");
+assert.ok(qHappyDetail.paid_at);
+assert.equal(qHappyDetail.sub_orders.length, 2);
+const qHappySubA = qHappyDetail.sub_orders.find((sub) => sub.outlet_id === outletA);
+const qHappySubB = qHappyDetail.sub_orders.find((sub) => sub.outlet_id === outletB);
+assert.equal(qHappySubA.total, 32000);
+assert.equal(qHappySubB.total, 8000);
+assert.equal(qHappySubB.status, "masuk");
+const qHappyPaidStatus = await orderStatus(qHappyToken);
+assert.equal(qHappyPaidStatus.data.order.status, "lunas");
+assert.equal(qHappyPaidStatus.data.order.payment.status, "paid");
+assert.equal(qHappyPaidStatus.data.order.sub_orders.length, 2);
+for (const sub of qHappyPaidStatus.data.order.sub_orders) {
+  assert.deepEqual(sortedKeys(sub), ["id", "outlet_name", "status"]);
+}
+const qHappyReceipt = (await call(`${api}/orders/${qHappy.id}/receipt`, kantin)).data;
+assert.equal(qHappyReceipt.payment_method, "qris");
+assert.equal(qHappyReceipt.cashier_name, null);
+assert.equal(qHappyReceipt.total, 40000);
+assert.equal(qHappyReceipt.paid_at, qHappyDetail.paid_at);
+
+const duplicateSettle = await sendWebhook(notification(qHappyRef, {
+  transaction_id: qHappyTx,
+  transaction_status: "settlement",
+  gross_amount: "40000.00",
+}));
+assert.equal(duplicateSettle.status, 200);
+const qHappyAfterDuplicate = await inspectPayment(qHappy.id);
+assert.equal(qHappyAfterDuplicate.payment.status, "paid");
+assert.equal(qHappyAfterDuplicate.payment.paid_at, qHappyAfterSettle.payment.paid_at);
+assert.deepEqual(qHappyAfterDuplicate.events.at(-1), {
+  source: "webhook",
+  provider_status: "settlement",
+  outcome: "noop",
+});
+assert.equal((await getOrder(qHappy.id)).sub_orders.length, 2);
+
+const stalePending = await sendWebhook(notification(qHappyRef, {
+  transaction_id: qHappyTx,
+  transaction_status: "pending",
+  status_code: "201",
+  gross_amount: "40000.00",
+}));
+assert.equal(stalePending.status, 200);
+const staleExpire = await sendWebhook(notification(qHappyRef, {
+  transaction_id: qHappyTx,
+  transaction_status: "expire",
+  status_code: "407",
+  gross_amount: "40000.00",
+}));
+assert.equal(staleExpire.status, 200);
+const qHappyAfterStale = await inspectPayment(qHappy.id);
+assert.equal(qHappyAfterStale.payment.status, "paid");
+assert.equal(qHappyAfterStale.payment.paid_at, qHappyAfterSettle.payment.paid_at);
+assert.deepEqual(qHappyAfterStale.events.at(-1), {
+  source: "webhook",
+  provider_status: "settlement",
+  outcome: "noop",
+});
+await mockSet({ set_tx: { provider_ref: qHappyRef, status: "expire" } });
+const conflictHook = await sendWebhook(notification(qHappyRef, {
+  transaction_id: qHappyTx,
+  transaction_status: "expire",
+  status_code: "407",
+  gross_amount: "40000.00",
+}));
+assert.equal(conflictHook.status, 200);
+const qHappyAfterConflict = await inspectPayment(qHappy.id);
+assert.equal(qHappyAfterConflict.payment.status, "paid");
+assert.equal(qHappyAfterConflict.payment.paid_at, qHappyAfterSettle.payment.paid_at);
+assert.deepEqual(qHappyAfterConflict.events.at(-1), {
+  source: "webhook",
+  provider_status: "expire",
+  outcome: "conflict",
+});
+assert.equal((await getOrder(qHappy.id)).status, "lunas");
+
+// Shift summary, dashboard, reports, and rejection of a paid sub-order.
+const shift3Paid = (await call(`${api}/shifts/current`, kantin)).data;
+assert.equal(shift3Paid.id, shift3.id);
+assert.equal(shift3Paid.cash_received, 0);
+assert.equal(shift3Paid.qris_received, 40000);
+assert.equal(shift3Paid.paid_order_count, 1);
+assert.equal(shift3Paid.expected_cash, 5000);
+assert.equal(shift3Paid.actual_cash, null);
+const dashQris1 = (await call(`${api}/dashboard`, kantin)).data;
+assert.equal(dashQris1.date, today);
+assert.deepEqual(dashQris1.gross_received, { cash: 112000, qris: 40000 });
+assert.equal(dashQris1.outlet_revenue, 144000);
+assert.equal(dashQris1.unpaid_order_count, 2);
+assert.deepEqual(dashQris1.active_shift, shift3Paid);
+const reportQris1 = (await call(`${api}/reports/sales?${reportQuery}`, kantin)).data;
+assert.deepEqual(reportQris1.gross_received, { cash: 112000, qris: 40000 });
+assert.deepEqual(reportQris1.outlet_sales, [
+  { outlet_id: outletA, outlet_name: "Warung A", revenue: 128000, sub_order_count: 4 },
+  { outlet_id: outletB, outlet_name: "Warung B", revenue: 16000, sub_order_count: 2 },
+]);
+const rejectedQrisSub = (await patch(`${api}/sub-orders/${qHappySubB.id}/status`, b, {
+  status: "ditolak",
+  reason: "Stok habis",
+})).data;
+assert.equal(rejectedQrisSub.status, "ditolak");
+const reportQris2 = (await call(`${api}/reports/sales?${reportQuery}`, kantin)).data;
+assert.deepEqual(reportQris2.gross_received, { cash: 112000, qris: 40000 });
+assert.deepEqual(reportQris2.outlet_sales, [
+  { outlet_id: outletA, outlet_name: "Warung A", revenue: 128000, sub_order_count: 4 },
+  { outlet_id: outletB, outlet_name: "Warung B", revenue: 8000, sub_order_count: 1 },
+]);
+assert.equal((await call(`${api}/dashboard`, kantin)).data.outlet_revenue, 136000);
+
+// Late settlement stays on the closed shift and updates QRIS totals.
+await mockSet({ reset: true });
+const qLateRes = await post(`${api}/orders/walk-in`, kantin, {
+  client_order_id: randomUUID(),
+  payment_method: "qris",
+  items: [{ menu_item_id: itemA.id, qty: 1 }],
+}, 201);
+const qLate = qLateRes.data.order;
+assert.equal(qLate.payment.status, "pending");
+assert.match(qLate.payment.qr_image_url, /^https:\/\/mock\.midtrans\.test\/qr\//);
+const qLateDb = await inspectPayment(qLate.id);
+const qLateRef = qLateDb.payment.provider_ref;
+const qLateTx = qLateDb.payment.transaction_id;
+assert.equal(qLateDb.payment.shift_id, shift3.id);
+const closedShift3 = (await post(`${api}/shifts/${shift3.id}/close`, kantin, {
+  actual_cash: 5000,
+})).data;
+assert.ok(closedShift3.closed_at);
+assert.equal(closedShift3.cash_received, 0);
+assert.equal(closedShift3.qris_received, 40000);
+assert.equal(closedShift3.paid_order_count, 1);
+assert.equal(closedShift3.expected_cash, 5000);
+assert.equal(closedShift3.actual_cash, 5000);
+assert.equal(closedShift3.difference, 0);
+assert.equal((await call(`${api}/shifts/current`, kantin)).data, null);
+await mockSet({ set_tx: { provider_ref: qLateRef, status: "settlement" } });
+const lateHook = await sendWebhook(notification(qLateRef, {
+  transaction_id: qLateTx,
+  transaction_status: "settlement",
+  gross_amount: "16000.00",
+}));
+assert.equal(lateHook.status, 200);
+const qLateAfter = await inspectPayment(qLate.id);
+assert.equal(qLateAfter.payment.status, "paid");
+assert.equal(qLateAfter.payment.shift_id, shift3.id);
+assert.equal(qLateAfter.payment.next_reconcile_at, null);
+assert.deepEqual(qLateAfter.events.at(-1), {
+  source: "webhook",
+  provider_status: "settlement",
+  outcome: "paid",
+});
+const qLateDetail = await getOrder(qLate.id);
+assert.equal(qLateDetail.status, "lunas");
+assert.equal(qLateDetail.sub_orders.length, 1);
+assert.equal(qLateDetail.sub_orders[0].outlet_id, outletA);
+assert.equal(qLateDetail.sub_orders[0].total, 16000);
+const shift3After = (await shiftsFor(kantin)).find((row) => row.id === shift3.id);
+assert.equal(shift3After.qris_received, 56000);
+assert.equal(shift3After.paid_order_count, 2);
+assert.equal(shift3After.cash_received, 0);
+assert.equal(shift3After.expected_cash, 5000);
+assert.equal(shift3After.actual_cash, 5000);
+assert.equal(shift3After.difference, 0);
+const dashQris2 = (await call(`${api}/dashboard`, kantin)).data;
+assert.deepEqual(dashQris2.gross_received, { cash: 112000, qris: 56000 });
+assert.equal(dashQris2.outlet_revenue, 152000);
+assert.equal(dashQris2.active_shift, null);
+const reportQris3 = (await call(`${api}/reports/sales?${reportQuery}`, kantin)).data;
+assert.deepEqual(reportQris3.gross_received, { cash: 112000, qris: 56000 });
+assert.deepEqual(reportQris3.outlet_sales, [
+  { outlet_id: outletA, outlet_name: "Warung A", revenue: 144000, sub_order_count: 5 },
+  { outlet_id: outletB, outlet_name: "Warung B", revenue: 8000, sub_order_count: 1 },
+]);
+const qLateReceipt = (await call(`${api}/orders/${qLate.id}/receipt`, kantin)).data;
+assert.equal(qLateReceipt.payment_method, "qris");
+assert.equal(qLateReceipt.cashier_name, null);
+assert.equal(qLateReceipt.total, 16000);
+
+// Terminal provider states and cancellation flows under a fresh shift.
+await mockSet({ reset: true });
+const shift4 = (await post(`${api}/shifts/open`, kantin, { opening_cash: 10000 })).data;
+async function createPendingQris() {
+  const res = await post(`${api}/orders/walk-in`, kantin, {
+    client_order_id: randomUUID(),
+    payment_method: "qris",
+    items: [{ menu_item_id: itemA.id, qty: 1 }],
+  }, 201);
+  const order = res.data.order;
+  assert.equal(order.payment.status, "pending");
+  const db = await inspectPayment(order.id);
+  assert.equal(db.payment.status, "pending");
+  assert.match(db.payment.qr_image_url, /^https:\/\//);
+  assert.ok(db.payment.expires_at);
+  return {
+    order,
+    token: res.data.order_token,
+    db,
+    ref: db.payment.provider_ref,
+    tx: db.payment.transaction_id,
+  };
+}
+
+const qExpire = await createPendingQris();
+await mockSet({ set_tx: { provider_ref: qExpire.ref, status: "expire" } });
+assert.equal((await sendWebhook(notification(qExpire.ref, {
+  transaction_id: qExpire.tx,
+  transaction_status: "expire",
+  status_code: "407",
+  gross_amount: "16000.00",
+}))).status, 200);
+const qExpireDb = await inspectPayment(qExpire.order.id);
+assert.equal(qExpireDb.payment.status, "expired");
+assert.equal(qExpireDb.payment.paid_at, null);
+assert.equal(qExpireDb.payment.next_reconcile_at, null);
+assert.deepEqual(qExpireDb.events.at(-1), {
+  source: "webhook",
+  provider_status: "expire",
+  outcome: "expired",
+});
+const qExpireDetail = await getOrder(qExpire.order.id);
+assert.equal(qExpireDetail.status, "kedaluwarsa");
+assert.equal(qExpireDetail.cancelled_at, null);
+assert.equal(qExpireDetail.sub_orders.length, 0);
+assert.equal(
+  (await post(`${api}/orders/${qExpire.order.id}/void`, kantin, { reason: "Coba batal" }, 409))
+    .error.code,
+  "INVALID_STATUS_TRANSITION",
+);
+
+const qCancel = await createPendingQris();
+await mockSet({ set_tx: { provider_ref: qCancel.ref, status: "cancel" } });
+assert.equal((await sendWebhook(notification(qCancel.ref, {
+  transaction_id: qCancel.tx,
+  transaction_status: "cancel",
+  status_code: "407",
+  gross_amount: "16000.00",
+}))).status, 200);
+const qCancelDb = await inspectPayment(qCancel.order.id);
+assert.equal(qCancelDb.payment.status, "cancelled");
+assert.equal(qCancelDb.payment.cancel_reason, null);
+assert.deepEqual(qCancelDb.events.at(-1), {
+  source: "webhook",
+  provider_status: "cancel",
+  outcome: "cancelled",
+});
+const qCancelDetail = await getOrder(qCancel.order.id);
+assert.equal(qCancelDetail.status, "dibatalkan");
+assert.equal(qCancelDetail.cancellation_reason, "Pembayaran QRIS dibatalkan oleh gateway.");
+assert.ok(qCancelDetail.cancelled_at);
+
+const qDeny = await createPendingQris();
+await mockSet({ set_tx: { provider_ref: qDeny.ref, status: "deny" } });
+assert.equal((await sendWebhook(notification(qDeny.ref, {
+  transaction_id: qDeny.tx,
+  transaction_status: "deny",
+  status_code: "202",
+  gross_amount: "16000.00",
+}))).status, 200);
+const qDenyDb = await inspectPayment(qDeny.order.id);
+assert.equal(qDenyDb.payment.status, "cancelled");
+assert.deepEqual(qDenyDb.events.at(-1), {
+  source: "webhook",
+  provider_status: "deny",
+  outcome: "cancelled",
+});
+assert.equal((await getOrder(qDeny.order.id)).status, "dibatalkan");
+
+const qFailure = await createPendingQris();
+await mockSet({ set_tx: { provider_ref: qFailure.ref, status: "failure" } });
+assert.equal((await sendWebhook(notification(qFailure.ref, {
+  transaction_id: qFailure.tx,
+  transaction_status: "failure",
+  status_code: "202",
+  gross_amount: "16000.00",
+}))).status, 200);
+const qFailureDb = await inspectPayment(qFailure.order.id);
+assert.equal(qFailureDb.payment.status, "failed");
+assert.deepEqual(qFailureDb.events.at(-1), {
+  source: "webhook",
+  provider_status: "failure",
+  outcome: "failed",
+});
+const qFailureDetail = await getOrder(qFailure.order.id);
+assert.equal(qFailureDetail.status, "dibatalkan");
+assert.equal(qFailureDetail.cancellation_reason, "Pembayaran QRIS gagal diproses.");
+const reportBeforeVoid = (await call(`${api}/reports/sales?${reportQuery}`, kantin)).data;
+assert.deepEqual(reportBeforeVoid.gross_received, { cash: 112000, qris: 56000 });
+assert.deepEqual(reportBeforeVoid.outlet_sales, reportQris3.outlet_sales);
+assert.equal((await call(`${api}/dashboard`, kantin)).data.unpaid_order_count, 2);
+
+// Missing QR actions are recovered from the documented QR endpoint.
+await mockSet({ charge_mode: "ok_no_actions" });
+const qVoidRes = await post(`${api}/orders/walk-in`, kantin, {
+  client_order_id: randomUUID(),
+  payment_method: "qris",
+  items: [{ menu_item_id: itemA.id, qty: 1 }],
+}, 201);
+const qVoidOrder = qVoidRes.data.order;
+const qVoidDb0 = await inspectPayment(qVoidOrder.id);
+assert.equal(qVoidOrder.payment.status, "pending");
+assert.equal(
+  qVoidOrder.payment.qr_image_url,
+  `https://mock.midtrans.test/v2/qris/${qVoidDb0.payment.transaction_id}/qr-code`,
+);
+assert.ok(qVoidOrder.payment.expires_at);
+const voidOk = await post(`${api}/orders/${qVoidOrder.id}/void`, kantin, {
+  reason: "Salah input",
+}, 200);
+assert.equal(voidOk.data.order.status, "dibatalkan");
+assert.equal(voidOk.data.order.payment.status, "cancelled");
+const voidOkDetail = await getOrder(qVoidOrder.id);
+assert.equal(voidOkDetail.cancellation_reason, "Salah input");
+assert.ok(voidOkDetail.cancelled_at);
+const voidOkDb = await inspectPayment(qVoidOrder.id);
+assert.equal(voidOkDb.payment.status, "cancelled");
+assert.equal(voidOkDb.payment.cancel_reason, "Salah input");
+assert.ok(voidOkDb.payment.cancel_requested_at);
+assert.equal(voidOkDb.payment.cancel_requested_by, k.user_id);
+assert.equal(voidOkDb.payment.next_reconcile_at, null);
+assert.deepEqual(voidOkDb.events.slice(-2), [
+  { source: "cancel", provider_status: "pending", outcome: "requested" },
+  { source: "cancel", provider_status: "cancel", outcome: "cancelled" },
+]);
+
+// Void stays 202 while gateway cancellation is unconfirmed, then reconciles.
+const qWait = await createPendingQris();
+await mockSet({ cancel_mode: "pending" });
+const voidWait = await post(`${api}/orders/${qWait.order.id}/void`, kantin, {
+  reason: "Pelanggan batal",
+}, 202);
+assert.equal(voidWait.data.order.status, "menunggu_bayar");
+assert.equal(voidWait.data.order.payment.status, "pending");
+const qWaitDb1 = await inspectPayment(qWait.order.id);
+assert.equal(qWaitDb1.payment.status, "pending");
+assert.equal(qWaitDb1.payment.cancel_reason, "Pelanggan batal");
+assert.ok(qWaitDb1.payment.cancel_requested_at);
+assert.deepEqual(qWaitDb1.events.slice(-2), [
+  { source: "cancel", provider_status: "pending", outcome: "requested" },
+  { source: "cancel", provider_status: "pending", outcome: "pending" },
+]);
+await makeDue(qWait.order.id, true);
+const recWait = await sendReconcile(serviceKey);
+assert.equal(recWait.status, 200);
+assert.equal(recWait.body.ok, true);
+assert.equal(recWait.body.claimed, 1);
+assert.equal(recWait.body.processed, 1);
+assert.equal(recWait.body.completed, 1);
+const qWaitDb2 = await inspectPayment(qWait.order.id);
+assert.equal(qWaitDb2.payment.status, "cancelled");
+assert.equal(qWaitDb2.payment.next_reconcile_at, null);
+assert.deepEqual(qWaitDb2.events.at(-1), {
+  source: "cancel",
+  provider_status: "cancel",
+  outcome: "cancelled",
+});
+const qWaitDetail = await getOrder(qWait.order.id);
+assert.equal(qWaitDetail.status, "dibatalkan");
+assert.equal(qWaitDetail.cancellation_reason, "Pelanggan batal");
+
+// A verified settlement wins a cancellation race and stays lunas.
+const qRace = await createPendingQris();
+await mockSet({ cancel_mode: "settle_race" });
+const voidRace = await post(`${api}/orders/${qRace.order.id}/void`, kantin, {
+  reason: "Balapan",
+}, 200);
+const raceOrder = voidRace.data.order;
+assert.equal(raceOrder.status, "lunas");
+assert.equal(raceOrder.payment.status, "paid");
+assert.ok(raceOrder.paid_at);
+const qRaceDb = await inspectPayment(qRace.order.id);
+assert.equal(qRaceDb.payment.status, "paid");
+assert.equal(qRaceDb.payment.cancel_reason, "Balapan");
+assert.ok(qRaceDb.payment.cancel_requested_at);
+assert.equal(qRaceDb.payment.cancel_requested_by, k.user_id);
+assert.equal(qRaceDb.payment.next_reconcile_at, null);
+assert.deepEqual(qRaceDb.events.slice(-2), [
+  { source: "cancel", provider_status: "pending", outcome: "requested" },
+  { source: "cancel", provider_status: "settlement", outcome: "paid" },
+]);
+const qRaceDetail = await getOrder(qRace.order.id);
+assert.equal(qRaceDetail.status, "lunas");
+assert.equal(qRaceDetail.sub_orders.length, 1);
+assert.equal(qRaceDetail.sub_orders[0].total, 16000);
+assert.equal(
+  (await post(`${api}/orders/${qRace.order.id}/void`, kantin, { reason: "Lagi" }, 409))
+    .error.code,
+  "INVALID_STATUS_TRANSITION",
+);
+let shift4Now = (await call(`${api}/shifts/current`, kantin)).data;
+assert.equal(shift4Now.id, shift4.id);
+assert.equal(shift4Now.qris_received, 16000);
+assert.equal(shift4Now.paid_order_count, 1);
+assert.equal(shift4Now.cash_received, 0);
+assert.equal(shift4Now.expected_cash, 10000);
+
+// Reconcile endpoint auth and idle response.
+assert.equal((await rawCall("/functions/v1/reconcile-qris", { method: "GET" })).status, 405);
+assert.equal((await sendReconcile()).status, 401);
+assert.equal((await sendReconcile("wrong-key")).status, 401);
+const recIdle = await sendReconcile(serviceKey);
+assert.equal(recIdle.status, 200);
+assert.deepEqual(recIdle.body, { ok: true, claimed: 0, processed: 0, completed: 0 });
+
+// Invalid 2xx charge recovers via Get Status; a missed webhook settles via reconcile.
+await mockSet({ charge_mode: "invalid200_created" });
+const qMissRes = await post(`${api}/orders/walk-in`, kantin, {
+  client_order_id: randomUUID(),
+  payment_method: "qris",
+  items: [{ menu_item_id: itemA.id, qty: 1 }],
+}, 201);
+const qMiss = qMissRes.data.order;
+assert.equal(qMiss.payment.status, "pending");
+const qMissDb0 = await inspectPayment(qMiss.id);
+const qMissRef = qMissDb0.payment.provider_ref;
+const qMissTx = qMissDb0.payment.transaction_id;
+assert.match(qMissTx, /^mock-tx-\d{4}$/);
+assert.equal(
+  qMiss.payment.qr_image_url,
+  `https://mock.midtrans.test/v2/qris/${qMissTx}/qr-code`,
+);
+assert.ok(qMiss.payment.expires_at);
+await mockSet({ set_tx: { provider_ref: qMissRef, status: "settlement" } });
+const chargeBeforeReconcile = (await mockGet()).body.counters.charge;
+await makeDue(qMiss.id, true);
+const recMiss = await sendReconcile(serviceKey);
+assert.equal(recMiss.status, 200);
+assert.deepEqual(recMiss.body, { ok: true, claimed: 1, processed: 1, completed: 1 });
+assert.equal((await mockGet()).body.counters.charge, chargeBeforeReconcile);
+const qMissDb = await inspectPayment(qMiss.id);
+assert.equal(qMissDb.payment.status, "paid");
+assert.equal(qMissDb.payment.shift_id, shift4.id);
+assert.equal(qMissDb.payment.next_reconcile_at, null);
+assert.deepEqual(qMissDb.events.slice(-2), [
+  { source: "charge", provider_status: "pending", outcome: "pending" },
+  { source: "reconcile", provider_status: "settlement", outcome: "paid" },
+]);
+const qMissDetail = await getOrder(qMiss.id);
+assert.equal(qMissDetail.status, "lunas");
+assert.equal(qMissDetail.sub_orders.length, 1);
+shift4Now = (await call(`${api}/shifts/current`, kantin)).data;
+assert.equal(shift4Now.qris_received, 32000);
+assert.equal(shift4Now.paid_order_count, 2);
+
+// Ambiguous charge returns 202 creating, keeps one provider_ref, and recovers on replay.
+const qAmbigBody = {
+  client_order_id: randomUUID(),
+  payment_method: "qris",
+  items: [{ menu_item_id: itemA.id, qty: 1 }],
+};
+await mockSet({ charge_mode: "error500" });
+const qAmbigRes = await post(`${api}/orders/walk-in`, kantin, qAmbigBody, 202);
+const qAmbig = qAmbigRes.data.order;
+assert.equal(qAmbig.status, "menunggu_bayar");
+assert.equal(qAmbig.payment.status, "creating");
+assert.equal(qAmbig.payment.qr_image_url, null);
+assert.equal(qAmbig.payment.expires_at, null);
+const qAmbigDb0 = await inspectPayment(qAmbig.id);
+const qAmbigRef = qAmbigDb0.payment.provider_ref;
+assert.equal(qAmbigDb0.payment.transaction_id, null);
+assert.equal(qAmbigDb0.payment.status, "creating");
+assert.equal(qAmbigDb0.payment.shift_id, shift4.id);
+assert.deepEqual(qAmbigDb0.events, [
+  { source: "charge", provider_status: "unavailable", outcome: "gateway_error" },
+]);
+const ambigChargeCount = (await mockGet()).body.counters.charge;
+assert.equal((await mockGet()).body.transactions.some((tx) => tx.order_id === qAmbigRef), false);
+const notFoundHook = await sendWebhook(notification(qAmbigRef, {
+  transaction_id: "mock-tx-unknown",
+  transaction_status: "settlement",
+  gross_amount: "16000.00",
+}));
+assert.equal(notFoundHook.status, 503);
+assert.equal(notFoundHook.body.ok, false);
+const qAmbigAfter503 = await inspectPayment(qAmbig.id);
+assert.deepEqual(qAmbigAfter503.events, qAmbigDb0.events);
+assert.equal(qAmbigAfter503.payment.status, "creating");
+const qAmbigNotDue = await post(`${api}/orders/walk-in`, kantin, qAmbigBody, 202);
+assert.equal(qAmbigNotDue.data.order.id, qAmbig.id);
+assert.equal(qAmbigNotDue.data.order.payment.status, "creating");
+assert.equal((await mockGet()).body.counters.charge, ambigChargeCount);
+await makeDue(qAmbig.id, true);
+const qAmbigRetry = await post(`${api}/orders/walk-in`, kantin, qAmbigBody, 200);
+assert.equal(qAmbigRetry.data.order.id, qAmbig.id);
+assert.equal(qAmbigRetry.data.order.payment.status, "pending");
+assert.match(
+  qAmbigRetry.data.order.payment.qr_image_url,
+  /^https:\/\/mock\.midtrans\.test\/qr\/mock-tx-\d{4}$/,
+);
+const mockAfterAmbig = (await mockGet()).body;
+assert.equal(mockAfterAmbig.counters.charge, ambigChargeCount + 1);
+const ambigCharges = mockAfterAmbig.charge_requests.filter(
+  (row) => row.body?.transaction_details?.order_id === qAmbigRef,
+);
+assert.equal(ambigCharges.length, 2);
+assert.equal(ambigCharges.every((row) => row.authorized), true);
+const qAmbigDb1 = await inspectPayment(qAmbig.id);
+assert.equal(qAmbigDb1.payment.provider_ref, qAmbigRef);
+assert.equal(qAmbigDb1.payment.status, "pending");
+assert.match(qAmbigDb1.payment.transaction_id, /^mock-tx-\d{4}$/);
+assert.deepEqual(qAmbigDb1.events.at(-1), {
+  source: "charge",
+  provider_status: "pending",
+  outcome: "pending",
+});
+assert.equal(
+  (await post(`${api}/orders/${qAmbig.id}/void`, kantin, { reason: "Batal setelah pulih" }, 200))
+    .data.order.status,
+  "dibatalkan",
+);
+
+// Voiding a creating bill with no provider transaction resolves through reconcile.
+await mockSet({ charge_mode: "error500" });
+const qUncreatedRes = await post(`${api}/orders/walk-in`, kantin, {
+  client_order_id: randomUUID(),
+  payment_method: "qris",
+  items: [{ menu_item_id: itemA.id, qty: 1 }],
+}, 202);
+const qUncreated = qUncreatedRes.data.order;
+assert.equal(qUncreated.payment.status, "creating");
+const voidUncreated = await post(`${api}/orders/${qUncreated.id}/void`, kantin, {
+  reason: "Batal sebelum dibuat",
+}, 202);
+assert.equal(voidUncreated.data.order.status, "menunggu_bayar");
+assert.equal(voidUncreated.data.order.payment.status, "creating");
+const qUncreatedDb0 = await inspectPayment(qUncreated.id);
+assert.equal(qUncreatedDb0.payment.cancel_reason, "Batal sebelum dibuat");
+assert.ok(qUncreatedDb0.payment.cancel_requested_at);
+assert.equal(qUncreatedDb0.payment.cancel_requested_by, k.user_id);
+assert.deepEqual(qUncreatedDb0.events.at(-1), {
+  source: "cancel",
+  provider_status: "creating",
+  outcome: "requested",
+});
+const cancelCountBefore = (await mockGet()).body.counters.cancel;
+await makeDue(qUncreated.id, true);
+const recUncreated = await sendReconcile(serviceKey);
+assert.equal(recUncreated.status, 200);
+assert.deepEqual(recUncreated.body, { ok: true, claimed: 1, processed: 1, completed: 1 });
+assert.equal((await mockGet()).body.counters.cancel, cancelCountBefore);
+const qUncreatedDb1 = await inspectPayment(qUncreated.id);
+assert.equal(qUncreatedDb1.payment.status, "cancelled");
+assert.equal(qUncreatedDb1.payment.next_reconcile_at, null);
+assert.deepEqual(qUncreatedDb1.events.slice(-2), [
+  { source: "cancel", provider_status: "creating", outcome: "requested" },
+  { source: "cancel", provider_status: "not_found", outcome: "cancelled" },
+]);
+const qUncreatedDetail = await getOrder(qUncreated.id);
+assert.equal(qUncreatedDetail.status, "dibatalkan");
+assert.equal(qUncreatedDetail.cancellation_reason, "Batal sebelum dibuat");
+
+// Cafe is QRIS-only: tunai stays unavailable, QRIS needs a shift and settles.
+const cafeCategory = (await post(`${api}/outlets/${cafeOutlet.id}/categories`, cafe, {
+  name: "Minuman",
+})).data;
+const cafeItem = (await post(`${api}/outlets/${cafeOutlet.id}/menu-items`, cafe, {
+  category_id: cafeCategory.id,
+  name: "Kopi Susu",
+  price: 12000,
+})).data;
+const cafeQrisNoShift = await post(`${api}/orders/walk-in`, cafe, {
+  client_order_id: randomUUID(),
+  payment_method: "qris",
+  items: [{ menu_item_id: cafeItem.id, qty: 1 }],
+}, 409);
+assert.equal(cafeQrisNoShift.error.code, "SHIFT_REQUIRED");
+const cafeShift = (await post(`${api}/shifts/open`, cafe, { opening_cash: 0 })).data;
+const cafeCash = await post(`${api}/orders/walk-in`, cafe, {
+  client_order_id: randomUUID(),
+  payment_method: "tunai",
+  items: [{ menu_item_id: cafeItem.id, qty: 1 }],
+}, 409);
+assert.equal(cafeCash.error.code, "PAYMENT_METHOD_UNAVAILABLE");
+const cafeQrisRes = await post(`${api}/orders/walk-in`, cafe, {
+  client_order_id: randomUUID(),
+  payment_method: "qris",
+  items: [{ menu_item_id: cafeItem.id, qty: 1 }],
+}, 201);
+const cafeQris = cafeQrisRes.data.order;
+assert.equal(cafeQris.total, 12000);
+assert.equal(cafeQris.payment.method, "qris");
+assert.equal(cafeQris.payment.status, "pending");
+assert.match(cafeQris.payment.qr_image_url, /^https:\/\/mock\.midtrans\.test\/qr\//);
+assert.ok(cafeQris.payment.expires_at);
+const cafeDb = await inspectPayment(cafeQris.id);
+const cafeRef = cafeDb.payment.provider_ref;
+const cafeTx = cafeDb.payment.transaction_id;
+assert.equal(cafeDb.payment.shift_id, cafeShift.id);
+await mockSet({ set_tx: { provider_ref: cafeRef, status: "settlement" } });
+assert.equal((await sendWebhook(notification(cafeRef, {
+  transaction_id: cafeTx,
+  transaction_status: "settlement",
+  gross_amount: "12000.00",
+}))).status, 200);
+const cafePaid = await getOrder(cafeQris.id, cafe);
+assert.equal(cafePaid.status, "lunas");
+assert.equal(cafePaid.sub_orders.length, 1);
+assert.equal(cafePaid.sub_orders[0].outlet_id, cafeOutlet.id);
+assert.equal(cafePaid.sub_orders[0].total, 12000);
+const cafeReceipt = (await call(`${api}/orders/${cafeQris.id}/receipt`, cafe)).data;
+assert.equal(cafeReceipt.payment_method, "qris");
+assert.equal(cafeReceipt.cashier_name, null);
+assert.equal(cafeReceipt.total, 12000);
+const cafeDash = (await call(`${api}/dashboard`, cafe)).data;
+assert.deepEqual(cafeDash.gross_received, { cash: 0, qris: 12000 });
+assert.equal(cafeDash.outlet_revenue, 12000);
+assert.equal(cafeDash.order_count, 1);
+assert.equal(cafeDash.unpaid_order_count, 0);
+const cafeQrisReport = (await call(`${api}/reports/sales?${reportQuery}`, cafe)).data;
+assert.deepEqual(cafeQrisReport.gross_received, { cash: 0, qris: 12000 });
+assert.deepEqual(cafeQrisReport.outlet_sales, [
+  {
+    outlet_id: cafeOutlet.id,
+    outlet_name: cafeOutlet.name,
+    revenue: 12000,
+    sub_order_count: 1,
+  },
+]);
+const cafeShiftNow = (await call(`${api}/shifts/current`, cafe)).data;
+assert.equal(cafeShiftNow.cash_received, 0);
+assert.equal(cafeShiftNow.qris_received, 12000);
+assert.equal(cafeShiftNow.paid_order_count, 1);
+const cafeShiftClosed = (await post(`${api}/shifts/${cafeShift.id}/close`, cafe, {
+  actual_cash: 0,
+})).data;
+assert.equal(cafeShiftClosed.expected_cash, 0);
+assert.equal(cafeShiftClosed.actual_cash, 0);
+assert.equal(cafeShiftClosed.difference, 0);
+assert.equal(cafeShiftClosed.qris_received, 12000);
+assert.equal(cafeShiftClosed.paid_order_count, 1);
+
+// Final kantin shift, dashboard, reports, and order list projection.
+const shift4BeforeClose = (await call(`${api}/shifts/current`, kantin)).data;
+assert.equal(shift4BeforeClose.qris_received, 32000);
+assert.equal(shift4BeforeClose.paid_order_count, 2);
+assert.equal(shift4BeforeClose.cash_received, 0);
+const closedShift4 = (await post(`${api}/shifts/${shift4.id}/close`, kantin, {
+  actual_cash: 10000,
+})).data;
+assert.equal(closedShift4.expected_cash, 10000);
+assert.equal(closedShift4.actual_cash, 10000);
+assert.equal(closedShift4.difference, 0);
+assert.equal(closedShift4.cash_received, 0);
+assert.equal(closedShift4.qris_received, 32000);
+assert.equal(closedShift4.paid_order_count, 2);
+const finalDash = (await call(`${api}/dashboard`, kantin)).data;
+assert.deepEqual(finalDash.gross_received, { cash: 112000, qris: 88000 });
+assert.equal(finalDash.outlet_revenue, 184000);
+assert.equal(finalDash.unpaid_order_count, 2);
+assert.equal(finalDash.active_shift, null);
+const finalReport = (await call(`${api}/reports/sales?${reportQuery}`, kantin)).data;
+assert.deepEqual(finalReport.gross_received, { cash: 112000, qris: 88000 });
+assert.deepEqual(finalReport.outlet_sales, [
+  { outlet_id: outletA, outlet_name: "Warung A", revenue: 176000, sub_order_count: 7 },
+  { outlet_id: outletB, outlet_name: "Warung B", revenue: 8000, sub_order_count: 1 },
+]);
+const qrisOrderList = await call(`${api}/orders?payment_method=qris&limit=100`, kantin);
+assert.ok(qrisOrderList.data.items.length >= 12);
+assert.ok(qrisOrderList.data.items.every((row) => row.payment.method === "qris"));
+assert.ok(qrisOrderList.data.items.every((row) => sortedKeys(row.payment).length === 2));
+assert.ok(qrisOrderList.data.items.some((row) => row.id === qHappy.id && row.payment.status === "paid"));
+assert.ok(
+  qrisOrderList.data.items.some(
+    (row) => row.id === qExpire.order.id && row.status === "kedaluwarsa",
+  ),
+);
+console.log("OK: QRIS Midtrans, webhook, void, rekonsiliasi, shift, laporan, dan struk Tahap 4.");
+})();
+}

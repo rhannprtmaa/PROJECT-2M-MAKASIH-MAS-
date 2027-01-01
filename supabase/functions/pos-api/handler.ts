@@ -7,7 +7,7 @@ import {
 } from "./context.ts";
 import { masterRoutes } from "./master.ts";
 import { orderRoutes } from "./orders.ts";
-import { callAdmin, callRpc } from "./rpc.ts";
+import { callAdmin, callRpc, callServiceRpc } from "./rpc.ts";
 import { parseBusiness } from "./validation.ts";
 
 function storageBase(config: Config): string {
@@ -132,6 +132,7 @@ export function createHandler(config: Config, request: typeof fetch = fetch) {
       },
       rpc: (name, args, withAuth = true) =>
         callRpc(config, request, name, args, withAuth ? authorization : undefined),
+      rpcService: (name, args) => callServiceRpc(config, request, name, args),
       admin: (method, adminPath, body) => callAdmin(config, request, method, adminPath, body),
       imageUrl: (pathValue) =>
         pathValue ? `${storageBase(config)}/${pathValue}` : null,

@@ -2,6 +2,8 @@
 // Uses the actual Auth and PostgREST services. Only the Storage tables and the
 // gateway routing are fixtures; no hosted keys, database or volumes are used.
 import { createHandler } from "../supabase/functions/pos-api/handler.ts";
+import { createWebhookHandler } from "../supabase/functions/midtrans-webhook/handler.ts";
+import { createReconcileHandler } from "../supabase/functions/reconcile-qris/handler.ts";
 
 const network = `multipos-test-${crypto.randomUUID()}`;
 const containers: string[] = [];
@@ -172,6 +174,17 @@ async function run() {
   }
   await sql(await Deno.readTextFile("supabase/seed.sql"));
   await sql(await Deno.readTextFile("tests/isolation.sql"));
+  await sql(`
+    insert into private.payment_connections (
+      business_id, provider, environment, merchant_id, secret_ref, is_active
+    )
+    select distinct business_id, 'midtrans', 'sandbox', 'M-MOCK-001', 'MIDTRANS_SERVER_KEY', true
+    from public.staff_accounts
+    where user_id in (
+      '10000000-0000-4000-8000-000000000001',
+      '10000000-0000-4000-8000-000000000002'
+    );
+  `);
   // These are fixture rows in tmpfs. Never write directly to Storage's managed tables.
   await sql(`
     begin;
@@ -205,6 +218,282 @@ async function run() {
   }, ["-p", "127.0.0.1::3000"]);
   const restUrl = await ready(rest, 3000, "/");
   const serviceKey = await signServiceKey(jwt);
+  const mockServerKey = "mock-midtrans-server-key";
+  const mockPublicBaseUrl = "https://mock.midtrans.test";
+  const mockBaseUrl = `${apiUrl}/mock-midtrans`;
+
+  type MockTx = {
+    order_id: string;
+    transaction_id: string;
+    amount: string;
+    merchant_id: string;
+    status: string;
+    expiry_time: string | null;
+  };
+  let mockTxs = new Map<string, MockTx>();
+  let mockChargeRequests: Array<{ authorized: boolean; body: unknown }> = [];
+  let mockChargeMode = "ok";
+  let mockCancelMode = "ok";
+  let mockFailStatusCalls = 0;
+  let mockTxSeq = 0;
+  let mockCounters = { charge: 0, status: 0, cancel: 0 };
+
+  function mockReset() {
+    mockTxs = new Map();
+    mockChargeRequests = [];
+    mockChargeMode = "ok";
+    mockCancelMode = "ok";
+    mockFailStatusCalls = 0;
+    mockCounters = { charge: 0, status: 0, cancel: 0 };
+  }
+  function objectOf(value: unknown): Record<string, unknown> | null {
+    return value && typeof value === "object" && !Array.isArray(value)
+      ? value as Record<string, unknown>
+      : null;
+  }
+  function mockTimestamp(ms: number): string {
+    const shifted = new Date(ms + 7 * 3600_000);
+    const pad = (value: number) => String(value).padStart(2, "0");
+    return `${shifted.getUTCFullYear()}-${pad(shifted.getUTCMonth() + 1)}-${
+      pad(shifted.getUTCDate())
+    } ${pad(shifted.getUTCHours())}:${pad(shifted.getUTCMinutes())}:${pad(shifted.getUTCSeconds())}`;
+  }
+  function mockAmount(value: unknown): string {
+    const amount = typeof value === "number" ? value : Number(value);
+    return `${Number.isFinite(amount) ? Math.trunc(amount) : 0}.00`;
+  }
+  function mockAuthOk(req: Request): boolean {
+    return req.headers.get("Authorization") === `Basic ${btoa(`${mockServerKey}:`)}`;
+  }
+  function mockTxBody(tx: MockTx, status?: string): Record<string, unknown> {
+    const body: Record<string, unknown> = {
+      status_code: "200",
+      status_message: "Success, transaction is found",
+      transaction_id: tx.transaction_id,
+      order_id: tx.order_id,
+      gross_amount: tx.amount,
+      payment_type: "qris",
+      transaction_time: mockTimestamp(Date.now()),
+      transaction_status: status ?? tx.status,
+      fraud_status: "accept",
+      currency: "IDR",
+      merchant_id: tx.merchant_id,
+    };
+    if (tx.expiry_time !== null) body.expiry_time = tx.expiry_time;
+    return body;
+  }
+
+  async function handleMock(req: Request, url: URL): Promise<Response> {
+    const path = url.pathname.slice("/mock-midtrans".length);
+    if (path === "/v2/charge" && req.method === "POST") {
+      mockCounters.charge++;
+      const mode = mockChargeMode;
+      mockChargeMode = "ok";
+      const body = objectOf(await req.json().catch(() => null));
+      mockChargeRequests.push({ authorized: mockAuthOk(req), body });
+      const details = objectOf(body?.transaction_details);
+      const orderId = typeof details?.order_id === "string" ? details.order_id : "";
+      const amount = mockAmount(details?.gross_amount);
+      if (!orderId) {
+        return Response.json({ status_code: "400", status_message: "bad order" }, { status: 400 });
+      }
+      if (mode === "final400") {
+        return Response.json(
+          { status_code: "400", status_message: "invalid transaction" },
+          { status: 400 },
+        );
+      }
+      if (mode === "error500") {
+        return Response.json(
+          { status_code: "500", status_message: "internal error" },
+          { status: 500 },
+        );
+      }
+      const tx: MockTx = {
+        order_id: orderId,
+        transaction_id: `mock-tx-${String(++mockTxSeq).padStart(4, "0")}`,
+        amount,
+        merchant_id: "M-MOCK-001",
+        status: "pending",
+        expiry_time: mode === "omit_expiry" ? null : mockTimestamp(Date.now() + 10 * 60_000),
+      };
+      mockTxs.set(orderId, tx);
+      if (mode === "created_error500") {
+        return Response.json(
+          { status_code: "500", status_message: "internal error" },
+          { status: 500 },
+        );
+      }
+      if (mode === "invalid200_created") {
+        return Response.json(
+          { order_id: orderId, payment_type: "qris", gross_amount: amount },
+          { status: 200 },
+        );
+      }
+      const responseBody: Record<string, unknown> = {
+        status_code: "201",
+        status_message: "QRIS transaction is created",
+        transaction_id: tx.transaction_id,
+        order_id: tx.order_id,
+        gross_amount: tx.amount,
+        payment_type: "qris",
+        transaction_time: mockTimestamp(Date.now()),
+        transaction_status: "pending",
+        merchant_id: tx.merchant_id,
+        currency: "IDR",
+      };
+      if (tx.expiry_time !== null) responseBody.expiry_time = tx.expiry_time;
+      if (mode !== "ok_no_actions") {
+        responseBody.actions = [{
+          name: "generate-qr-code-v2",
+          method: "GET",
+          url: `${mockPublicBaseUrl}/qr/${tx.transaction_id}`,
+        }];
+      }
+      return Response.json(responseBody, { status: 201 });
+    }
+    const statusMatch = /^\/v2\/([^/]+)\/status$/.exec(path);
+    if (statusMatch && req.method === "GET") {
+      mockCounters.status++;
+      if (mockFailStatusCalls > 0) {
+        mockFailStatusCalls--;
+        return Response.json(
+          { status_code: "500", status_message: "status error" },
+          { status: 500 },
+        );
+      }
+      const orderId = decodeURIComponent(statusMatch[1]);
+      const tx = mockTxs.get(orderId);
+      if (!tx) {
+        return Response.json(
+          { status_code: "404", status_message: "Transaction doesn't exist." },
+          { status: 404 },
+        );
+      }
+      return Response.json(mockTxBody(tx));
+    }
+    const cancelMatch = /^\/v2\/([^/]+)\/cancel$/.exec(path);
+    if (cancelMatch && req.method === "POST") {
+      mockCounters.cancel++;
+      const orderId = decodeURIComponent(cancelMatch[1]);
+      const tx = mockTxs.get(orderId);
+      if (!tx) {
+        return Response.json(
+          { status_code: "404", status_message: "Transaction doesn't exist." },
+          { status: 404 },
+        );
+      }
+      const mode = mockCancelMode;
+      mockCancelMode = "ok";
+      if (mode === "error500") {
+        return Response.json({ status_code: "500", status_message: "cancel error" }, {
+          status: 500,
+        });
+      }
+      if (mode === "pending") return Response.json(mockTxBody(tx, "pending"));
+      if (mode === "settle_race") {
+        tx.status = "settlement";
+        return Response.json(mockTxBody(tx, "pending"));
+      }
+      tx.status = "cancel";
+      return Response.json(mockTxBody(tx, "cancel"));
+    }
+    return Response.json({ status_code: "404", status_message: "Not found" }, { status: 404 });
+  }
+
+  async function handleMockControl(req: Request): Promise<Response> {
+    if (req.method === "GET") {
+      return Response.json({
+        next_charge_mode: mockChargeMode,
+        next_cancel_mode: mockCancelMode,
+        fail_status_remaining: mockFailStatusCalls,
+        counters: mockCounters,
+        transactions: [...mockTxs.values()],
+        charge_requests: mockChargeRequests,
+      });
+    }
+    if (req.method !== "POST") return new Response(null, { status: 405 });
+    const body = objectOf(await req.json().catch(() => null));
+    if (!body) return Response.json({ ok: false }, { status: 400 });
+    if (body.reset === true) mockReset();
+    if (typeof body.charge_mode === "string") mockChargeMode = body.charge_mode;
+    if (typeof body.cancel_mode === "string") mockCancelMode = body.cancel_mode;
+    if (typeof body.fail_status === "number") mockFailStatusCalls = body.fail_status;
+    const setTx = objectOf(body.set_tx);
+    if (setTx) {
+      const ref = typeof setTx.provider_ref === "string" ? setTx.provider_ref : "";
+      const tx = mockTxs.get(ref);
+      if (!tx) return Response.json({ ok: false, error: "TX_NOT_FOUND" }, { status: 404 });
+      if (typeof setTx.status === "string") tx.status = setTx.status;
+      if (typeof setTx.expiry_minutes === "number") {
+        tx.expiry_time = mockTimestamp(Date.now() + setTx.expiry_minutes * 60_000);
+      } else if (setTx.expiry_minutes === null) {
+        tx.expiry_time = null;
+      }
+      return Response.json({ ok: true, transaction: tx });
+    }
+    return Response.json({ ok: true });
+  }
+
+  function sqlRaw(text: string) {
+    return docker(["exec", "-i", db, "psql", "-X", "-q", "-t", "-A", "-U", "postgres"], text);
+  }
+
+  const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  async function handleDbControl(req: Request): Promise<Response> {
+    if (req.method !== "POST") return new Response(null, { status: 405 });
+    const body = objectOf(await req.json().catch(() => null));
+    const orderId = typeof body?.order_id === "string" ? body.order_id : "";
+    if (!body || !UUID_RE.test(orderId)) return Response.json({ ok: false }, { status: 400 });
+    if (body.action === "inspect") {
+      const query = `select jsonb_build_object(
+        'payment', (
+          select jsonb_build_object(
+            'id', p.id, 'order_id', p.order_id, 'business_id', p.business_id,
+            'shift_id', p.shift_id, 'method', p.method, 'status', p.status, 'amount', p.amount,
+            'provider_ref', p.provider_ref, 'transaction_id', p.provider_transaction_id,
+            'qr_image_url', p.qr_image_url, 'expires_at', p.expires_at, 'paid_at', p.paid_at,
+            'cancel_requested_at', p.cancel_requested_at, 'cancel_reason', p.cancel_reason,
+            'cancel_requested_by', p.cancel_requested_by,
+            'reconcile_attempts', p.reconcile_attempts,
+            'next_reconcile_at', p.next_reconcile_at
+          )
+          from public.payments p where p.order_id = '${orderId}'
+        ),
+        'events', coalesce((
+          select jsonb_agg(jsonb_build_object(
+            'source', e.source, 'provider_status', e.provider_status, 'outcome', e.outcome
+          ) order by e.received_at, e.id)
+          from private.payment_events e
+          join public.payments p on p.id = e.payment_id
+          where p.order_id = '${orderId}'
+        ), '[]'::jsonb)
+      )::text;`;
+      const parsed = JSON.parse(await sqlRaw(query));
+      return Response.json({ ok: true, ...parsed });
+    }
+    if (body.action === "due") {
+      const only = body.only === true;
+      const prefix = only
+        ? `update public.payments set next_reconcile_at = now() + interval '1 day'
+           where status in ('creating', 'pending') and order_id <> '${orderId}';`
+        : "";
+      const update = `${prefix}
+        update public.payments set next_reconcile_at = now()
+        where order_id = '${orderId}' and status in ('creating', 'pending')
+        returning provider_ref;`;
+      const raw = await sqlRaw(update);
+      return Response.json({ ok: true, updated: raw.trim().length > 0 });
+    }
+    return Response.json({ ok: false }, { status: 400 });
+  }
+
+  const gatewayConfig = {
+    getSecret: (name: string) => name === "MIDTRANS_SERVER_KEY" ? mockServerKey : undefined,
+    midtransBaseUrl: mockBaseUrl,
+    midtransPublicBaseUrl: mockPublicBaseUrl,
+    midtransTimeoutMs: 2000,
+  };
   const handler = createHandler({
     restUrl,
     authUrl,
@@ -212,11 +501,40 @@ async function run() {
     serviceKey,
     storagePublicUrl: `${apiUrl}/storage/v1/object/public/menu-images`,
     origins: [],
+    ...gatewayConfig,
   });
-  const server = Deno.serve({ hostname: "127.0.0.1", port: 54321 }, (req) => {
-    if (req.headers.get("apikey") !== appKey) return new Response(null, { status: 401 });
+  const webhookHandler = createWebhookHandler({
+    restUrl,
+    serviceKey,
+    ...gatewayConfig,
+  });
+  const reconcileHandler = createReconcileHandler({
+    restUrl,
+    serviceKey,
+    ...gatewayConfig,
+    limit: 20,
+    leaseSeconds: 60,
+  });
+  const server = Deno.serve({ hostname: "127.0.0.1", port: 54321 }, async (req) => {
     const url = new URL(req.url);
-    if (url.pathname.startsWith("/functions/v1/pos-api/")) return handler(req);
+    if (
+      url.pathname === "/functions/v1/midtrans-webhook" ||
+      url.pathname.startsWith("/functions/v1/midtrans-webhook/")
+    ) return await webhookHandler(req);
+    if (
+      url.pathname === "/functions/v1/reconcile-qris" ||
+      url.pathname.startsWith("/functions/v1/reconcile-qris/")
+    ) return await reconcileHandler(req);
+    if (url.pathname === "/mock-midtrans" || url.pathname.startsWith("/mock-midtrans/")) {
+      return await handleMock(req, url);
+    }
+    if (url.pathname.startsWith("/__test/")) {
+      if (url.pathname === "/__test/mock") return await handleMockControl(req);
+      if (url.pathname === "/__test/db") return await handleDbControl(req);
+      return new Response(null, { status: 404 });
+    }
+    if (req.headers.get("apikey") !== appKey) return new Response(null, { status: 401 });
+    if (url.pathname.startsWith("/functions/v1/pos-api/")) return await handler(req);
     const prefix = url.pathname.startsWith("/auth/v1/") ? "/auth/v1" : "/rest/v1";
     const target = prefix === "/auth/v1" ? authUrl : restUrl;
     return fetch(target + url.pathname.slice(prefix.length) + url.search, {
@@ -228,7 +546,11 @@ async function run() {
   try {
     const { success } = await new Deno.Command("node", {
       args: ["tests/local.mjs"],
-      env: { MULTIPOS_LOCAL_KEY: appKey },
+      env: {
+        MULTIPOS_LOCAL_KEY: appKey,
+        MULTIPOS_SERVICE_KEY: serviceKey,
+        MULTIPOS_MIDTRANS_KEY: mockServerKey,
+      },
       stdout: "inherit",
       stderr: "inherit",
     }).spawn().status;

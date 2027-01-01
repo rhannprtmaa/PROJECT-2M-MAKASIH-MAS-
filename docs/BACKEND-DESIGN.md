@@ -1,12 +1,12 @@
 # Desain Backend MultiPOS — MVP
 
-**Status:** fondasi Tahap 1 tersedia untuk [pengujian lokal](../README.md). Bagian pemesanan, pembayaran dan Realtime masih berupa rancangan. [PRD](PRD.md) · [Kontrak API dan uji Postman](API.md)
+**Status:** Tahap 1–4 sudah diimplementasikan: fondasi dan isolasi, master data + resolve menu, alur tunai + shift + laporan, serta QRIS Midtrans Sandbox (charge, webhook, void/cancel, rekonsiliasi). Tahap 4 teruji dengan mock gateway di `npm run test:lite`; deploy dan uji Sandbox nyata di staging adalah langkah berikutnya. Realtime dan Postman collection masih berupa rancangan. [PRD](PRD.md) · [Kontrak API dan uji Postman](API.md)
 
 ## 1. Arsitektur
 
 - **Supabase Postgres** adalah sumber data utama. Migrasi SQL mendefinisikan skema, aturan akses (RLS), fungsi transaksional (RPC), dan event Realtime.
 - **Supabase Auth** untuk akun kasir dan staf outlet. Pelanggan scan QR meja dari browser dan tidak perlu membuat akun.
-- **Supabase Edge Functions** menyediakan API bisnis dan menangani Midtrans. REST bisnis memakai satu entry point `pos-api`; `midtrans-webhook` adalah endpoint terpisah untuk Midtrans. RPC internal tidak dipanggil langsung oleh FE.
+- **Supabase Edge Functions** menyediakan API bisnis dan menangani Midtrans. REST bisnis memakai satu entry point `pos-api`; `midtrans-webhook` adalah endpoint publik untuk notifikasi Midtrans; `reconcile-qris` adalah endpoint internal berjadwal yang hanya menerima bearer service role. RPC internal tidak dipanggil langsung oleh FE.
 - **Supabase Realtime** mengirim sinyal perubahan ke layar kasir, outlet, dan status pelanggan. Setelah sinyal atau reconnect, FE mengambil ulang data dari API.
 - **Supabase Storage** untuk gambar menu. **React/Vite di Cloudflare Pages** dikerjakan tim FE. **Midtrans Sandbox** dipakai untuk pengembangan/test QRIS.
 
@@ -20,7 +20,7 @@ flowchart LR
     MID --> WH["Edge Function midtrans-webhook"]
     WH --> MID
     WH --> DB
-    TASK["Rekonsiliasi berkala"] --> MID
+    TASK["pg_cron → reconcile-qris"] --> MID
     TASK --> DB
     DB --> RT["Private Broadcast"]
     RT --> FE
@@ -64,7 +64,7 @@ erDiagram
 | `order_counters` | PK `(business_id, order_date)`; counter dinaikkan atomik dalam transaksi checkout. `order_date` dihitung dari zona `Asia/Jakarta`. |
 | `orders` | `id`, `business_id`, tanggal/nomor, `client_order_id`, sumber `meja`/`walk_in`, referensi meja dan snapshot label, metode, status, total, `cashier_requested_at`, timestamp pembayaran, pembatalan beserta alasan/aktor. |
 | `order_items` | Referensi order, menu dan outlet, snapshot nama item dan outlet, harga satuan, `qty`, subtotal, `sub_order_id` kosong sampai pelunasan. |
-| `payments` | Satu per order untuk MVP. QRIS dibuat saat inisialisasi tagihan; tunai dicatat saat konfirmasi kasir. Menyimpan shift, metode/nominal/status, referensi merchant internal dan transaksi Midtrans, waktu pembayaran/kedaluwarsa, serta status permintaan pembatalan bila ada. |
+| `payments` | Satu per order untuk MVP. QRIS dibuat saat inisialisasi tagihan (`creating`) dengan referensi merchant stabil `MP-<uuid>`; tunai dicatat saat konfirmasi kasir. Menyimpan shift, koneksi, metode/nominal/status, `provider_transaction_id`, `qr_image_url`, waktu pembayaran/kedaluwarsa, permintaan pembatalan (`cancel_requested_at`, `cancel_reason`, `cancel_requested_by`), serta `reconcile_attempts` dan `next_reconcile_at`. |
 | `sub_orders` | `(order_id, outlet_id)` unik, `business_id`, status, subtotal, snapshot nomor/tanggal order dan label meja, alasan penolakan, waktu perubahan. Staf membaca proyeksi sub-order; tidak perlu akses ke order induk. |
 | `private.order_access` | Token pelacakan yang acak, terpisah dari nomor order, serta topik Realtime acak terpisah. Token hanya dikembalikan ke checkout yang sah, termasuk retry idempoten dari pemanggil yang sama. |
 | `private.payment_connections`, `private.payment_events` | Pemetaan bisnis ke koneksi merchant/server secret, status aktivasi, dan catatan rekonsiliasi gateway. Tidak dapat diakses dari FE. Log audit tidak menyimpan secret, header otorisasi, atau token pelanggan. |
@@ -88,17 +88,21 @@ erDiagram
 - Bucket `menu-images` untuk gambar publik; tetapkan batas 2 MB (2.000.000 byte) dan tipe JPEG, PNG, WebP. Upload/hapus hanya oleh kasir bisnis yang terkait dengan prefix `{business_id}/{outlet_id}/`. Nama file unik; tautan yang disimpan di menu harus memakai prefix outlet item itu.
 - Terapkan batas ukuran payload dan rate limit awal pada checkout serta "Saya di kasir". Token dan key idempotensi menggunakan nilai acak berentropi tinggi. Jangan log isi token, dan kirim respons bertoken dengan `Cache-Control: no-store`.
 
-**RPC transaksional utama** (nama rencana; hasil dipetakan oleh Edge Function ke kontrak API):
+**RPC transaksional utama** (hasil dipetakan oleh Edge Function ke kontrak API):
 
 | Fungsi SQL | Dipanggil dengan | Hasil |
 |---|---|---|
 | `onboard_business(name text, kind text)` | JWT akun terverifikasi | Bisnis dan outlet default, dibuat bersama atau dikembalikan dari percobaan sebelumnya. |
-| `create_table_order(table_token text, client_order_id uuid, method text, items jsonb)` | Backend setelah validasi request publik | Snapshot order dan, untuk QRIS, record tagihan serta referensi stabil sebelum charge. |
+| `create_table_order(table_token text, client_order_id uuid, method text, items jsonb)` | Backend setelah validasi request publik | Snapshot order; untuk QRIS mengunci shift aktif dan membuat `payments` `creating` dengan referensi stabil sebelum charge. |
 | `create_walk_in_order(client_order_id uuid, method text, items jsonb)` | JWT kasir | Sama dengan checkout meja, dengan bisnis dari akun kasir dan tanpa meja. |
 | `request_cashier(order_token text)` | Backend untuk order tunai pelanggan | Waktu permintaan pertama. |
 | `confirm_cash_payment(order_id uuid)` | JWT kasir | Pembayaran tunai + sub-order, dalam satu transaksi. |
-| `apply_qris_status(payment_id uuid, observation jsonb)` | Backend setelah verifikasi gateway | Hasil penerapan status provider, termasuk finalisasi dan sub-order saat lunas. |
-| `void_cash_order(order_id uuid, reason text)`, `request_qris_cancellation(order_id uuid, reason text)` | JWT kasir | Batal tunai atau permintaan batal QRIS yang diproses oleh backend ke gateway. |
+| `apply_qris_status(payment_id uuid, observation jsonb)` | Service role setelah verifikasi gateway | Menerapkan observasi `pending`/`settlement`/`expire`/`cancel`/`deny`/`failure` secara idempoten, memfinalisasi order + sub-order saat lunas, dan mencatat konflik tanpa menimpa status terminal. |
+| `record_qris_failure(payment_id uuid, source text, outcome text, final boolean)` | Service role | Backoff kegagalan sementara atau `failed` + order `dibatalkan` untuk penolakan final saat charge. |
+| `get_qris_payment_context(order_id uuid)`, `get_qris_payment_by_ref(provider_ref text)` | Service role | Konteks internal pembayaran QRIS untuk Edge Function, tanpa secret. |
+| `claim_qris_creating_payment(order_id uuid, lease_seconds integer)`, `claim_qris_reconcile(limit integer, lease_seconds integer)` | Service role | Klaim ber-lease agar hanya satu proses membuat tagihan/merekonsiliasi baris yang sama. |
+| `cancel_uncreated_qris_payment(payment_id uuid)` | Service role | Menutup tagihan `creating` tanpa transaksi provider setelah cancel diminta dan Get Status `not_found`. |
+| `void_cash_order(order_id uuid, reason text)`, `request_qris_cancellation(order_id uuid, reason text)` | JWT kasir | Batal tunai atau permintaan batal QRIS yang diproses backend ke gateway. |
 | `set_sub_order_status(sub_order_id uuid, status text, reason text)`, `set_menu_availability(item_id uuid, is_available boolean)` | JWT kasir/staf | Status setelah validasi cakupan dan transisi. |
 | `open_shift(opening_cash bigint)`, `close_shift(shift_id uuid, actual_cash bigint)` | JWT kasir | Shift serta ringkasan kas. |
 
@@ -121,6 +125,8 @@ erDiagram
 5. QRIS terkait shift saat tagihan dibuat; webhook sah tidak ditolak karena shift sudah tutup atau kasir logout. Kas fisik dan selisih ditetapkan saat tutup shift. Total QRIS dan jumlah transaksi pada ringkasan shift dapat berubah saat settlement terlambat. `paid_at` dipakai untuk laporan harian, terpisah dari shift operasional.
 6. Sandbox boleh memakai satu merchant uji yang dikelola server untuk dua bisnis dummy. Untuk produksi, QRIS baru diaktifkan setelah konfigurasi merchant/penerima dana milik bisnis diverifikasi. Tidak ada split dana otomatis per warung. `MIDTRANS_SERVER_KEY` sandbox dan konfigurasi produksi disimpan di server, terpisah antar-environment. Uji pembayaran dari HP yang sama dengan aplikasi QRIS yang ditargetkan; dukungan unggah gambar atau alur aplikasi pembayaran perlu dibuktikan. Uji webhook di Sandbox tidak menggantikan uji perangkat tersebut.
 
+**Implementasi Tahap 4:** `private.require_payment_method`, `private.qris_enabled`, dan `resolve_menu` membaca koneksi `private.payment_connections` aktif ber-provider `midtrans`; `create_order_core` menolak QRIS tanpa shift aktif (`409 SHIFT_REQUIRED`) dan menyisipkan `payments` `creating` + `provider_ref = 'MP-' || uuid` dalam transaksi yang sama sebelum Edge Function memanggil Core API (`/v2/charge`, `qris.acquirer=gopay`, `custom_expiry` 10 menit). Respons pending divalidasi terhadap nominal/metode/merchant/transaksi, lalu status dicek ulang; QR diambil dari `actions` (`generate-qr-code-v2`, lalu `generate-qr-code`) atau endpoint fallback `/v2/qris/{transaction_id}/qr-code`. `creating`/`pending` memakai backoff eksponensial lewat `next_reconcile_at` (creating 5–120 detik, pending 10–300 detik), dengan batas 30 detik saat cancel diminta. `midtrans-webhook` dan `reconcile-qris` berbagi orkestrasi TypeScript di `_shared/qris.ts`; `reconcile-qris` memanggil `claim_qris_reconcile` dan dijadwalkan tiap menit oleh `pg_cron` + `pg_net` dengan URL/service key dari Vault. Semua konflik dan no-op penting tercatat di `private.payment_events`; status terminal terverifikasi tidak pernah ditimpa.
+
 **Angka laporan:** penerimaan bruto dihitung dari `payments` lunas (tunai/QRIS); omzet per outlet dari `sub_orders` pada hari pelunasan, mengecualikan `ditolak`. Penolakan tidak mengubah transaksi bruto, dan refund belum dieksekusi/disinkronkan oleh sistem MVP. Status `ditolak` bisa mengoreksi omzet tanggal asal pada laporan. Dashboard harian menampilkan keduanya dengan label berbeda. Daftar order cash boleh melewati tengah malam sampai dibatalkan; hasil pencarian nomor menampilkan `order_date`, meja, dan total agar kasir memilih order yang benar.
 
 ## 5. Realtime
@@ -135,14 +141,14 @@ erDiagram
 - Payload hanya sinyal, misalnya `{ "order_id": "<uuid>" }` untuk kasir, `{ "sub_order_id": "<uuid>" }` untuk staf, `{}` untuk pelanggan. Informasi notifikasi diambil ulang via API berotorisasi, bukan disisipkan ke event. Broadcast hanya setelah commit; tidak digunakan untuk menandai order lunas di FE.
 - FE cek status saat masuk halaman, setelah channel berhasil subscribe/reconnect, saat tab kembali aktif, dan setelah menerima event. Jika channel pelanggan gagal, polling awal 5 detik saat tab aktif dengan backoff saat error; berhenti pada status batal/kedaluwarsa atau setelah seluruh sub-order terminal. Ukur latensi dari commit DB, terpisah dari keterlambatan Midtrans.
 
-## 6. Rencana pengerjaan backend
+## 6. Status pengerjaan backend
 
-| Urutan | Hasil yang bisa diperiksa |
-|---|---|
-| 1. Supabase lokal dan isolasi bisnis | Migrasi inti, Auth/onboarding, RLS; seed dua bisnis (kantin A/B dan cafe default). Bisa login dengan Postman dan membuktikan data antar-bisnis terpisah. |
-| 2. Master data dan akses pelanggan | Akun outlet, outlet/menu/meja, Storage, token QR. Scan/resolve menu menampilkan item bisnis yang benar. |
-| 3. Checkout tunai sebagai alur utuh | Nomor harian, shift, checkout/walk-in, "Saya di kasir", konfirmasi, struk, distribusi dan riwayat outlet. Satu order lintas dua outlet bisa diuji tanpa FE. |
-| 4. QRIS Midtrans Sandbox | Charge, status, webhook, batal/kedaluwarsa, rekonsiliasi, webhook ganda dan pembayaran setelah shift tutup; uji setup cafe QRIS saja. |
-| 5. Realtime, laporan dan handoff | Subscription privat, dashboard, laporan, build types, dokumentasi lokal, Postman collection/environment dan smoke test. Uji reconnect dan otorisasi FE. |
+| Urutan | Status | Hasil yang bisa diperiksa |
+|---|---|---|
+| 1. Supabase lokal dan isolasi bisnis | Selesai | Migrasi inti, Auth/onboarding, RLS; seed dua bisnis (kantin A/B dan cafe default). Bisa login dengan Postman dan membuktikan data antar-bisnis terpisah. |
+| 2. Master data dan akses pelanggan | Selesai | Akun outlet, outlet/menu/meja, Storage, token QR. Scan/resolve menu menampilkan item bisnis yang benar. |
+| 3. Checkout tunai sebagai alur utuh | Selesai | Nomor harian, shift, checkout/walk-in, "Saya di kasir", konfirmasi, struk, distribusi dan riwayat outlet. Satu order lintas dua outlet bisa diuji tanpa FE. |
+| 4. QRIS Midtrans Sandbox | Selesai di kode + mock lokal; uji Sandbox staging berikutnya | Charge, status, webhook, batal/kedaluwarsa, rekonsiliasi, webhook ganda, kegagalan gateway, dan pembayaran setelah shift tutup; cafe QRIS saja. |
+| 5. Realtime, laporan dan handoff | Berikutnya | Subscription privat, dashboard, laporan, build types, dokumentasi lokal, Postman collection/environment dan smoke test. Uji reconnect dan otorisasi FE. |
 
-Struktur sumber: `supabase/migrations/` (SQL untuk tabel/RLS/RPC), `supabase/functions/` (TypeScript), `supabase/config.jsonc` (Supabase CLI 3), `supabase/seed.sql`, dan `tests/`. `midtrans-webhook`, rekonsiliasi, serta `postman/` untuk collection/environment menyusul. Supabase CLI + Docker untuk pengujian lokal; deploy endpoint webhook ke proyek staging yang dapat diakses Midtrans. Seluruh skenario HTTP dapat diuji terlebih dahulu sesuai [panduan API](API.md).
+Struktur sumber: `supabase/migrations/` (SQL untuk tabel/RLS/RPC), `supabase/functions/` (TypeScript; `pos-api`, `midtrans-webhook`, `reconcile-qris`, dan `_shared`), `supabase/config.jsonc` (Supabase CLI 3), `supabase/seed.sql`, dan `tests/`. `postman/` untuk collection/environment menyusul. Supabase CLI + Docker untuk pengujian lokal; deploy fungsi dan migrasi Tahap 4 ke proyek staging yang dapat diakses Midtrans untuk uji Sandbox nyata. Seluruh skenario HTTP dapat diuji terlebih dahulu sesuai [panduan API](API.md).

@@ -65,6 +65,44 @@ export async function callRpc(
   }
 }
 
+export async function callServiceRpc(
+  config: Config,
+  request: typeof fetch,
+  name: string,
+  args: Record<string, unknown>,
+): Promise<RpcResult> {
+  if (!config.serviceKey) return { ok: false, code: "SERVICE_UNAVAILABLE" };
+  try {
+    const response = await request(`${config.restUrl}/rpc/${name}`, {
+      method: "POST",
+      headers: {
+        apikey: config.serviceKey,
+        Authorization: `Bearer ${config.serviceKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(args),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (response.ok) {
+      const text = await response.text();
+      return { ok: true, data: text ? JSON.parse(text) : null };
+    }
+    let code: ErrorCode | null = null;
+    try {
+      const text = await response.text();
+      if (text) {
+        const parsed = JSON.parse(text) as { message?: unknown };
+        code = knownCode(parsed?.message);
+      }
+    } catch {
+      code = null;
+    }
+    return { ok: false, code: code ?? "SERVICE_UNAVAILABLE" };
+  } catch {
+    return { ok: false, code: "SERVICE_UNAVAILABLE" };
+  }
+}
+
 export async function callAdmin(
   config: Config,
   request: typeof fetch,

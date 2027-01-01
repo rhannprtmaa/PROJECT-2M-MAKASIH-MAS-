@@ -90,7 +90,13 @@ export function createWebhookHandler(config: WebhookConfig) {
 
     const gateway = resolveGateway(context, { ...config, request });
     if (!gateway) return json({ ok: false }, 503);
-    const validation = await validateNotification(raw, context, gateway.serverKey);
+    const signatureSecretRef =
+      `${context.secret_ref.replace(/_SERVER_KEY$/, "")}_SIGNATURE_SECRET_KEY`;
+    const signatureSecret = config.getSecret?.(signatureSecretRef)?.trim() ||
+      (context.secret_ref === "MIDTRANS_SERVER_KEY"
+        ? config.getSecret?.("MIDTRANS_SIGNATURE_SERVER_KEY")?.trim()
+        : undefined) || gateway.serverKey;
+    const validation = await validateNotification(raw, context, signatureSecret);
     if (!validation.ok) return json({ ok: true }, 200);
 
     const statusResult = await getQrisStatus(gateway, context.provider_ref);

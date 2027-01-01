@@ -315,9 +315,9 @@ export async function computeNotificationSignature(
   orderId: string,
   statusCode: string,
   grossAmount: string,
-  serverKey: string,
+  signatureSecret: string,
 ): Promise<string> {
-  const bytes = new TextEncoder().encode(`${orderId}${statusCode}${grossAmount}${serverKey}`);
+  const bytes = new TextEncoder().encode(`${orderId}${statusCode}${grossAmount}${signatureSecret}`);
   const digest = await crypto.subtle.digest("SHA-512", bytes);
   return toHex(new Uint8Array(digest));
 }
@@ -427,7 +427,7 @@ export type NotificationFailure = { ok: false; status: 400 | 401; reason: string
 export async function validateNotification(
   raw: unknown,
   context: PaymentContext,
-  serverKey: string,
+  signatureSecret: string,
 ): Promise<NotificationValidation | NotificationFailure> {
   if (!isRecord(raw)) return { ok: false, status: 400, reason: "malformed" };
   const orderId = raw.order_id;
@@ -443,7 +443,7 @@ export async function validateNotification(
     return { ok: false, status: 400, reason: "fields" };
   }
   const grossText = String(grossAmount);
-  const expected = await computeNotificationSignature(orderId, statusCode, grossText, serverKey);
+  const expected = await computeNotificationSignature(orderId, statusCode, grossText, signatureSecret);
   if (!timingSafeEqualText(expected, signatureKey.toLowerCase())) {
     return { ok: false, status: 401, reason: "signature" };
   }

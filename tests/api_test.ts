@@ -1039,6 +1039,8 @@ Deno.test("Stage 4: QRIS void verifies cancellation, returns 202 while pending, 
 
 Deno.test("Stage 4: Midtrans webhook verifies signature, trusts Get Status, and maps failures", async () => {
   const serverKey = "server-key";
+  const signatureSecret = "signature-secret";
+  let signatureRef: string | null = null;
   const context = paymentContext({ status: "pending", transaction_id: "tx-1" });
   let gatewayMode: "settlement" | "not_found" | "error500" = "settlement";
   let lookupMode: "ok" | "missing" | "error" = "ok";
@@ -1047,7 +1049,10 @@ Deno.test("Stage 4: Midtrans webhook verifies signature, trusts Get Status, and 
   const handle = createWebhookHandler({
     restUrl: config.restUrl,
     serviceKey: "service-key",
-    getSecret: (name) => name === "MIDTRANS_SERVER_KEY" ? serverKey : undefined,
+    getSecret: (name) => {
+      if (name === "MIDTRANS_SERVER_KEY") return serverKey;
+      if (name === signatureRef) return signatureSecret;
+    },
     midtransBaseUrl: "https://api.midtrans.test",
     midtransPublicBaseUrl: "https://public.midtrans.test",
     midtransTimeoutMs: 1000,
@@ -1064,6 +1069,7 @@ Deno.test("Stage 4: Midtrans webhook verifies signature, trusts Get Status, and 
       }
       if (text === "https://api.midtrans.test/v2/MP-abc/status") {
         gatewayStatusCalls++;
+        equal(new Headers(init?.headers).get("Authorization"), `Basic ${btoa(`${serverKey}:`)}`);
         if (gatewayMode === "not_found") {
           return Promise.resolve(Response.json(
             { status_code: "404", status_message: "Transaction doesn't exist." },
@@ -1145,6 +1151,25 @@ Deno.test("Stage 4: Midtrans webhook verifies signature, trusts Get Status, and 
     body: "{",
   }));
   equal(res.status, 200);
+
+  lookupMode = "ok";
+  signatureRef = "MIDTRANS_SIGNATURE_SECRET_KEY";
+  const beforeSeparateSecret = gatewayStatusCalls;
+  res = await send(valid);
+  equal(res.status, 200);
+  equal(gatewayStatusCalls, beforeSeparateSecret);
+  equal(applyCalls.length, 1);
+
+  res = await send(await notificationFor(context, signatureSecret));
+  equal(res.status, 200);
+  equal(gatewayStatusCalls, beforeSeparateSecret + 1);
+  equal(applyCalls.length, 2);
+
+  signatureRef = "MIDTRANS_SIGNATURE_SERVER_KEY";
+  res = await send(await notificationFor(context, signatureSecret));
+  equal(res.status, 200);
+  equal(gatewayStatusCalls, beforeSeparateSecret + 2);
+  equal(applyCalls.length, 3);
 });
 
 Deno.test("Stage 4: reconcile-qris requires the service bearer and applies due payments", async () => {

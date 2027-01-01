@@ -1,6 +1,6 @@
 # Kontrak API MultiPOS v1
 
-**Status Tahap 1:** `GET /health`, `GET /me`, dan `POST /business/onboarding` sudah diimplementasikan untuk pengujian lokal. Endpoint lain di dokumen ini masih berupa rancangan. [Panduan lokal](../README.md) · [PRD](PRD.md) · [Desain backend](BACKEND-DESIGN.md)
+**Status Tahap 2:** `GET /health`, `GET /me`, `POST /business/onboarding`, seluruh endpoint master data (outlet, kategori, menu, meja, staf outlet), dan publik `POST /menu/resolve` sudah diimplementasikan. Endpoint transaksi, shift, dashboard, dan laporan masih berupa rancangan. [Panduan lokal](../README.md) · [PRD](PRD.md) · [Desain backend](BACKEND-DESIGN.md)
 
 ## 1. URL, autentikasi, dan format
 
@@ -23,8 +23,8 @@
 | `403` | `FORBIDDEN` (role tidak diizinkan atau akun dinonaktifkan) |
 | `404` | `NOT_FOUND`, `TABLE_NOT_FOUND`, `ORDER_NOT_FOUND` (termasuk resource di luar cakupan dan token salah; jangan bocorkan keberadaan resource) |
 | `405` | `METHOD_NOT_ALLOWED` (metode HTTP salah) |
-| `409` | `ITEM_UNAVAILABLE`, `PAYMENT_METHOD_UNAVAILABLE`, `IDEMPOTENCY_CONFLICT`, `SHIFT_REQUIRED`, `SHIFT_ALREADY_OPEN`, `INVALID_STATUS_TRANSITION` |
-| `413` | `PAYLOAD_TOO_LARGE` (body onboarding melebihi 4.096 byte) |
+| `409` | `ALREADY_EXISTS` (data duplikat seperti label meja atau akun staf), `ITEM_UNAVAILABLE`, `PAYMENT_METHOD_UNAVAILABLE`, `IDEMPOTENCY_CONFLICT`, `SHIFT_REQUIRED`, `SHIFT_ALREADY_OPEN`, `INVALID_STATUS_TRANSITION` |
+| `413` | `PAYLOAD_TOO_LARGE` (body onboarding melebihi 4.096 byte; endpoint lain 16.384 byte) |
 | `429` | `RATE_LIMITED` (ikuti `Retry-After`) |
 | `503` | `SERVICE_UNAVAILABLE` saat request belum dapat diproses; ulangi checkout dengan key yang sama |
 
@@ -112,7 +112,11 @@ Contoh checkout tunai lintas dua outlet:
 | Kasir | `POST /tables/{table_id}/rotate-token` | Token baru → row meja; QR lama tidak berlaku untuk order baru. |
 | Kasir | `GET /staff`, `POST /staff`, `PATCH /staff/{user_id}` | Buat `{ email, name, initial_password, outlet_id }`, edit `{ is_active }`. Respons `{ user_id, email, name, outlet_id, is_active }`; password tidak dikembalikan. |
 
-Gunakan `PATCH` dengan hanya field yang berubah. Pada `POST`, `name`/`label` diperlukan untuk data master, menu memerlukan `category_id` dan `price`, dan seluruh field pembuatan staf wajib. Detail deskripsi/gambar/kontak/zona opsional; status aktif dan stok tersedia default `true`. Kasir upload gambar melalui SDK Supabase Storage ke `menu-images/{business_id}/{outlet_id}/{filename}`; simpan object path sebagai `image_path`, bukan URL sembarang. FE merender QR meja dari `table_token` memakai URL halaman pelanggan yang disepakati antar-tim.
+Gunakan `PATCH` dengan hanya field yang berubah dan minimal satu field. Pada `POST`, `name`/`label` diperlukan untuk data master, menu memerlukan `category_id` dan `price`, dan seluruh field pembuatan staf wajib. Detail deskripsi/gambar/kontak/zona opsional; status aktif dan stok tersedia default `true`. Field yang tidak dikenal atau tidak boleh diubah (mis. `is_default`, `outlet_id` pada menu) ditolak `400 VALIDATION_ERROR`. `is_default` mengikuti outlet yang dibuat onboarding dan tidak dapat diubah lewat API. Kategori menu harus berada di outlet yang sama dengan item. `image_path` harus berformat `{business_id}/{outlet_id}/{filename}.jpg|jpeg|png|webp` milik outlet item tersebut; path lain ditolak `400`, dan `null` menghapus gambar. Kasir upload gambar melalui SDK Supabase Storage ke `menu-images/{business_id}/{outlet_id}/{filename}` (maksimal 2 MB, JPG/PNG/WebP); simpan object path sebagai `image_path`, bukan URL sembarang. FE merender QR meja dari `table_token` memakai URL halaman pelanggan yang disepakati antar-tim.
+
+- Label meja unik per bisnis; label duplikat menghasilkan `409 ALREADY_EXISTS`. Mematikan meja atau merotasi token membuat token lama ditolak `404 TABLE_NOT_FOUND` oleh `POST /menu/resolve`.
+- Akun staf hanya untuk bisnis `kantin`: cafe mendapat `403 FORBIDDEN`. Email, outlet, atau akun staf yang sudah terpakai menghasilkan `409 ALREADY_EXISTS`. Satu outlet maksimal satu akun staf. Email disimpan dalam huruf kecil; `initial_password` 8–72 byte dan tidak pernah dikembalikan. Menonaktifkan staf (`is_active: false`) melarang login Auth sekaligus memutus akses JWT lama; mengaktifkan kembali memulihkan login. Bila pembuatan akun Auth gagal ditautkan, akun yatim dibersihkan atau dilanjutkan aman saat request diulang.
+- `POST /menu/resolve` tidak memerlukan JWT dan hanya mengembalikan bisnis/meja aktif, outlet aktif, kategori aktif, serta item aktif dan tersedia. Bila QRIS belum aktif, `payment_methods` bisa kosong untuk cafe; kantin selalu memuat `tunai`.
 
 **Transaksi, outlet, dashboard**
 

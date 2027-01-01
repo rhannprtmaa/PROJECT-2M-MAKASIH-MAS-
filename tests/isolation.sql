@@ -16,6 +16,9 @@ declare
   sub_order uuid;
   outlet uuid;
   rel regclass;
+  func regprocedure;
+  v_token text;
+  resolved jsonb;
 begin
   assert kantin <> cafe, 'Missing or overlapping fixtures';
   foreach rel in array array[
@@ -32,6 +35,34 @@ begin
   assert not has_table_privilege('authenticated', 'private.order_access', 'select');
   assert not has_table_privilege('authenticated', 'private.payment_connections', 'select');
   assert not has_table_privilege('authenticated', 'private.payment_events', 'select');
+  assert not has_function_privilege('authenticated', 'private.require_account()'::regprocedure, 'execute');
+  assert not has_function_privilege('authenticated', 'private.require_cashier()'::regprocedure, 'execute');
+  foreach func in array array[
+    'public.list_outlets(integer,integer)'::regprocedure,
+    'public.create_outlet(jsonb)'::regprocedure,
+    'public.update_outlet(uuid,jsonb)'::regprocedure,
+    'public.list_categories(uuid,integer,integer)'::regprocedure,
+    'public.create_category(uuid,jsonb)'::regprocedure,
+    'public.update_category(uuid,jsonb)'::regprocedure,
+    'public.list_menu_items(uuid,integer,integer)'::regprocedure,
+    'public.create_menu_item(uuid,jsonb)'::regprocedure,
+    'public.update_menu_item(uuid,jsonb)'::regprocedure,
+    'public.set_menu_availability(uuid,boolean)'::regprocedure,
+    'public.list_tables(integer,integer)'::regprocedure,
+    'public.create_table(jsonb)'::regprocedure,
+    'public.update_table(uuid,jsonb)'::regprocedure,
+    'public.rotate_table_token(uuid)'::regprocedure,
+    'public.list_staff(integer,integer)'::regprocedure,
+    'public.prepare_staff_create(uuid,text)'::regprocedure,
+    'public.link_staff_account(uuid,text,text,uuid)'::regprocedure,
+    'public.staff_target(uuid)'::regprocedure,
+    'public.set_staff_active(uuid,boolean)'::regprocedure
+  ]::regprocedure[] loop
+    assert not has_function_privilege('anon', func, 'execute'), 'Anon execute: ' || func;
+    assert has_function_privilege('authenticated', func, 'execute'), 'Missing execute: ' || func;
+  end loop;
+  assert has_function_privilege('anon', 'public.resolve_menu(text)'::regprocedure, 'execute');
+  assert has_function_privilege('authenticated', 'public.resolve_menu(text)'::regprocedure, 'execute');
   assert exists (select 1 from storage.buckets where id = 'menu-images' and public
     and file_size_limit = 2000000 and allowed_mime_types = array['image/jpeg','image/png','image/webp']);
 
@@ -81,6 +112,30 @@ begin
     raise exception 'Item attached to another outlet';
   exception when foreign_key_violation then null;
   end;
+
+  insert into public.dining_tables (business_id, label) values (kantin, 'Meja Isolasi')
+    returning table_token into v_token;
+  resolved := public.resolve_menu(v_token);
+  assert (resolved #>> '{business,id}')::uuid = kantin, 'Resolve wrong business';
+  assert resolved -> 'payment_methods' = '["tunai"]'::jsonb, 'Kantin methods mismatch';
+  assert jsonb_array_length(resolved -> 'outlets') = 2, 'Expected outlets with menu';
+  assert not exists (
+    select 1 from jsonb_path_query(resolved, '$.outlets[*].categories[*].items[*]') menu_item
+    where menu_item ->> 'name' <> 'Test'
+  ), 'Resolve leaked hidden item';
+
+  select id into outlet from public.outlets where business_id = cafe and is_default;
+  insert into public.menu_categories (business_id, outlet_id, name) values (cafe, outlet, 'Cafe')
+    returning id into category;
+  insert into public.menu_items (business_id, outlet_id, category_id, name, price)
+    values (cafe, outlet, category, 'Kopi', 12000) returning id into item;
+  insert into public.dining_tables (business_id, label) values (cafe, 'Meja Cafe')
+    returning table_token into v_token;
+  resolved := public.resolve_menu(v_token);
+  assert resolved -> 'payment_methods' = '["qris"]'::jsonb, 'Cafe methods mismatch';
+  update public.menu_items set is_available = false where id = item;
+  resolved := public.resolve_menu(v_token);
+  assert jsonb_array_length(resolved -> 'outlets') = 0, 'Unavailable item shown';
 end;
 $$;
 
@@ -112,6 +167,9 @@ $$;
 
 set local request.jwt.claim.sub = '10000000-0000-4000-8000-000000000003';
 do $$
+declare
+  item_a uuid;
+  item_b uuid;
 begin
   assert (select count(*) from public.sub_orders where order_no = 900001) = 1;
   assert not exists (select 1 from public.order_items where outlet_id <> '20000000-0000-4000-8000-000000000001');
@@ -120,6 +178,24 @@ begin
   assert not exists (select 1 from public.payments);
   assert not exists (select 1 from public.shifts);
   assert not private.can_manage_image((private.active_account()).business_id || '/20000000-0000-4000-8000-000000000001/example.jpg');
+  select id into item_a from public.menu_items where outlet_id = '20000000-0000-4000-8000-000000000001' limit 1;
+  select id into item_b from public.menu_items where outlet_id = '20000000-0000-4000-8000-000000000002' limit 1;
+  assert (public.set_menu_availability(item_a, false) ->> 'is_available')::boolean = false;
+  begin
+    perform public.set_menu_availability(item_b, false);
+    raise exception 'Staff changed another outlet availability';
+  exception when sqlstate 'PT404' then null;
+  end;
+  begin
+    perform public.update_menu_item(item_a, '{"price":1}'::jsonb);
+    raise exception 'Staff changed menu price';
+  exception when sqlstate 'PT403' then null;
+  end;
+  begin
+    perform public.list_outlets(25, 0);
+    raise exception 'Staff listed outlets';
+  exception when sqlstate 'PT403' then null;
+  end;
 end;
 $$;
 

@@ -80,6 +80,33 @@ async function ready(name: string, port: number, path: string) {
   throw new Error(`${name} did not become ready (${state}, HTTP ${status ?? "unreachable"})`);
 }
 
+function base64Url(bytes: Uint8Array): string {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+async function signServiceKey(secret: string): Promise<string> {
+  const encoder = new TextEncoder();
+  const now = Math.floor(Date.now() / 1000);
+  const header = base64Url(encoder.encode(JSON.stringify({ alg: "HS256", typ: "JWT" })));
+  const payload = base64Url(encoder.encode(JSON.stringify({
+    role: "service_role",
+    iss: "supabase",
+    iat: now,
+    exp: now + 3600,
+  })));
+  const key = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const signature = await crypto.subtle.sign("HMAC", key, encoder.encode(`${header}.${payload}`));
+  return `${header}.${payload}.${base64Url(new Uint8Array(signature))}`;
+}
+
 async function run() {
   await start(db, "postgres:17-alpine", { POSTGRES_PASSWORD: crypto.randomUUID() }, [
     "--tmpfs",
@@ -177,7 +204,15 @@ async function run() {
     PGRST_JWT_SECRET: jwt,
   }, ["-p", "127.0.0.1::3000"]);
   const restUrl = await ready(rest, 3000, "/");
-  const handler = createHandler({ restUrl, apiKey: appKey, origins: [] });
+  const serviceKey = await signServiceKey(jwt);
+  const handler = createHandler({
+    restUrl,
+    authUrl,
+    apiKey: appKey,
+    serviceKey,
+    storagePublicUrl: `${apiUrl}/storage/v1/object/public/menu-images`,
+    origins: [],
+  });
   const server = Deno.serve({ hostname: "127.0.0.1", port: 54321 }, (req) => {
     if (req.headers.get("apikey") !== appKey) return new Response(null, { status: 401 });
     const url = new URL(req.url);
